@@ -1,6 +1,6 @@
 # DeepMilk
 
-版本：v1.2.0 · 版本代码：24
+版本：v1.2.1 · 版本代码：25
 
 **该项目完成过程中大量使用AI，当前Readme也为AI生成，预计近期进行人工整理。**
 
@@ -120,7 +120,7 @@ DeepMilk 使用 MIT 许可证，见 [LICENSE](LICENSE)。
 
 ## 检查更新
 
-应用从 [ZnPlus666/DeepMilk](https://github.com/ZnPlus666/DeepMilk) 的正式发布中检查更新。当前安装包为 `DeepMilk-v1.2.0-code24.apk`。
+应用从 [ZnPlus666/DeepMilk](https://github.com/ZnPlus666/DeepMilk) 的正式发布中检查更新。当前安装包为 `DeepMilk-v1.2.1-code25.apk`。
 
 ## 赞助支持
 
