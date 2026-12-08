@@ -2,6 +2,9 @@
 <EditText xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
+    android:inputType="textMultiLine|textCapSentences"
+    android:hint="@string/prompt_editor_hint"
+    android:importantForAutofill="no"
     android:fadeScrollbars="false"
     android:scrollbarStyle="insideInset"
     android:scrollbars="vertical" />

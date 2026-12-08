@@ -16,6 +16,7 @@ import android.view.View;
 final class CameraPreviewTransition extends View {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final RectF destination = new RectF();
     private Bitmap blurred;
     private int generation;
 
@@ -117,7 +118,8 @@ final class CameraPreviewTransition extends View {
         float scale = Math.min((float) getWidth() / blurred.getWidth(), (float) getHeight() / blurred.getHeight());
         float width = blurred.getWidth() * scale, height = blurred.getHeight() * scale;
         float left = (getWidth() - width) / 2, top = (getHeight() - height) / 2;
-        canvas.drawBitmap(blurred, (Rect) null, new RectF(left, top, left + width, top + height), paint);
+        destination.set(left, top, left + width, top + height);
+        canvas.drawBitmap(blurred, (Rect) null, destination, paint);
     }
 
     void clear() {

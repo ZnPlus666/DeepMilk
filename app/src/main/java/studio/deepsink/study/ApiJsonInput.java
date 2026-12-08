@@ -52,7 +52,6 @@ public final class ApiJsonInput extends CodeView {
         setShowSoftInputOnFocus(true);
         setTextDirection(TEXT_DIRECTION_LTR);
         setLayoutDirection(LAYOUT_DIRECTION_LTR);
-        setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE);
         setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
         setPadding(dp(context, 12), dp(context, 12), dp(context, 12), dp(context, 12));
         addTextChangedListener(new TextWatcher() {

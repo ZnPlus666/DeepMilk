@@ -2,5 +2,6 @@
 <studio.deepsink.study.ApiJsonInput xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
+    android:breakStrategy="simple"
     android:scrollbars="vertical"
     android:fadeScrollbars="false" />

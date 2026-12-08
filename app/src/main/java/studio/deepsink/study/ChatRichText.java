@@ -119,7 +119,7 @@ final class ChatRichText extends WebView {
         settings.setTextZoom(textZoom(getContext()));
         addJavascriptInterface(new Host(), "Android");
         setWebViewClient(new WebViewClient() {
-            @android.annotation.TargetApi(26)
+            @androidx.annotation.RequiresApi(26)
             @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
                 android.util.Log.w("DeepMilkRenderer", "Web renderer exited. didCrash=" + detail.didCrash());
                 ChatMessageText message = owner;
@@ -462,7 +462,8 @@ final class ChatRichText extends WebView {
     private void dismissSelectionMagnifier() {
         removeCallbacks(moveSelectionLens);
         lensFramePending = false;
-        if (selectionMagnifier != null) selectionMagnifier.dismiss();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && selectionMagnifier != null)
+            selectionMagnifier.dismiss();
     }
 
     private void trackSelectionPointer(MotionEvent event) {

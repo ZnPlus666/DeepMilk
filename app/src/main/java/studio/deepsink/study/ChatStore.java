@@ -489,7 +489,7 @@ final class ChatStore {
     }
 
     private void clearLegacyHistory() {
-        if (preferences.contains(LEGACY_SESSIONS)) preferences.edit().remove(LEGACY_SESSIONS).commit();
+        if (preferences.contains(LEGACY_SESSIONS)) preferences.edit().remove(LEGACY_SESSIONS).apply();
     }
 
     boolean historyReady() {

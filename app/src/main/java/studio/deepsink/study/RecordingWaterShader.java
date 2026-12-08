@@ -1,12 +1,12 @@
 package studio.deepsink.study;
 
-import android.annotation.TargetApi;
+import androidx.annotation.RequiresApi;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RuntimeShader;
 import android.os.Build;
 
-@TargetApi(Build.VERSION_CODES.TIRAMISU)
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
 final class RecordingWaterShader {
     private static final String PROGRAM = """
             uniform float4 region;

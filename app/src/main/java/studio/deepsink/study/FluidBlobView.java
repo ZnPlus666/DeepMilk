@@ -93,7 +93,7 @@ final class FluidBlobView extends View {
         bounds.set((getWidth() - width) / 2, (getHeight() - height) / 2,
                 (getWidth() + width) / 2, (getHeight() + height) / 2);
         if (size > 0) {
-            if (shader != null && canvas.isHardwareAccelerated()) {
+            if (Build.VERSION.SDK_INT >= 33 && shader != null && canvas.isHardwareAccelerated()) {
                 shader.draw(canvas, paint, bounds, phase, ENERGY, base, shade, light);
             } else {
                 drawCanvasGradient(canvas);
@@ -138,7 +138,7 @@ final class FluidBlobView extends View {
     }
 
     // This program synthesizes a moving color field from waves in local coordinates.
-    @android.annotation.TargetApi(33)
+    @androidx.annotation.RequiresApi(33)
     private static final class ShaderRenderer {
         private static final String SOURCE = """
                 uniform float4 area;

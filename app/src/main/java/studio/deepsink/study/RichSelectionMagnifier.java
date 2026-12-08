@@ -1,7 +1,7 @@
 package studio.deepsink.study;
 
 import android.animation.ValueAnimator;
-import android.annotation.TargetApi;
+import androidx.annotation.RequiresApi;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.os.Build;
@@ -12,7 +12,7 @@ import android.widget.Magnifier;
 import static studio.deepsink.study.Ui.*;
 
 /** Magnifies the composited reply, including the selection tint and formatted text. */
-@TargetApi(Build.VERSION_CODES.P)
+@RequiresApi(Build.VERSION_CODES.P)
 final class RichSelectionMagnifier {
     private static final float LINE_TRANSITION_MS = 125f;
     private final View anchor;

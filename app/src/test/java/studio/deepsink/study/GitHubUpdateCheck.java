@@ -33,7 +33,7 @@ public final class GitHubUpdateCheck {
         JSONObject asset = new JSONObject().put("name", name).put("size", 3000000).put("state", "uploaded")
                 .put("browser_download_url", "https://github.com/ZnPlus666/DeepMilk/releases/download/" + encode(tag) + "/" + encode(name));
         return new JSONObject().put("tag_name", tag).put("draft", false).put("prerelease", preview)
-                .put("body", "更新说明\n修复问题").put("assets", new JSONArray().put(asset));
+                .put("body", "DeepMilk\n\n- 更新说明\n- 修复问题\n\n版本：v1.2.0\n发布日期：2026.12.08").put("assets", new JSONArray().put(asset));
     }
     private static JSONObject asset(JSONObject release) throws org.json.JSONException { return release.getJSONArray("assets").getJSONObject(0); }
     private static GitHubReleaseFeed.Release find(JSONObject release, int code, String name) {
@@ -59,7 +59,7 @@ public final class GitHubUpdateCheck {
         JSONObject stable = release("v1.2.0", 25, false);
         GitHubReleaseFeed.Release result = find(stable, 24, "v1.2.0-beta.2");
         check(result != null && result.code() == 25 && result.name().equals("v1.2.0"), "beta receives stable update");
-        check(result.notes().equals("更新说明\n修复问题"), "Unicode release notes");
+        check(result.notes().equals("- 更新说明\n- 修复问题"), "Unicode release notes");
         check(result.download().toString().endsWith("DeepMilk-v1.2.0-code25.apk"), "exact asset download URL");
         check(find(stable, 25, "v1.2.0") == null, "same build is not an update");
         check(find(stable, 26, "v1.2.0-beta.2") == null, "lower code cannot be installed as update");
@@ -99,7 +99,7 @@ public final class GitHubUpdateCheck {
         String githubName = "DeepMilk-GitHub-v1.2.0-code25.apk";
         asset(changed).put("name", githubName).put("browser_download_url", "https://github.com/ZnPlus666/DeepMilk/releases/download/v1.2.0/" + githubName);
         check(find(changed, 24, "v1.2.0-beta.2") != null, "explicit GitHub edition filename accepted");
-        changed = new JSONObject(stable.toString()).put("body", "x".repeat(7000));
+        changed = new JSONObject(stable.toString()).put("body", "- " + "x".repeat(7000));
         check(find(changed, 24, "v1.2.0-beta.2").notes().length() == 6001, "release notes have display limit");
         check(find(release("v1.2.0+build.25", 25, false), 24, "v1.2.0-beta.2") != null, "encoded build metadata in URL");
 

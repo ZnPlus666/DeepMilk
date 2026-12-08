@@ -20,6 +20,10 @@ final class GitHubReleaseFeed {
     private static final Pattern VERSION = Pattern.compile("[vV]?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:\\.(0|[1-9][0-9]*))?"
             + "(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?");
 
+    private static final Pattern RELEASE_METADATA = Pattern.compile(
+            "^(?:版本(?:代码|号|名称)?|发布日期|发布时间|日期|version(?:[ \t]*(?:code|name))?|release[ \t]*date|date)[ \t]*[:：]",
+            Pattern.CASE_INSENSITIVE);
+
     record Release(int code, String name, String notes, URI download) {}
 
     static Release find(JSONArray releases, int installedCode, String installedName) {
@@ -51,13 +55,40 @@ final class GitHubReleaseFeed {
                 if (selected != null && code == selected.code() && version.compareTo(selectedVersion) <= 0) continue;
                 String download = REPOSITORY_URL + "/releases/download/" + encode(tag) + "/" + encode(filename);
                 if (!download.equals(asset.optString("browser_download_url", ""))) continue;
-                String notes = item.opt("body") instanceof String text ? text.trim() : "";
-                if (notes.length() > 6000) notes = notes.substring(0, 6000) + "…";
+                String notes = item.opt("body") instanceof String text ? updateNotes(text) : "";
                 selected = new Release(code, tag, notes, URI.create(download));
                 selectedVersion = version;
             }
         }
         return selected;
+    }
+
+    /** Keep top-level release bullets; prose, metadata and fenced examples stay out of the dialog. */
+    static String updateNotes(String body) {
+        if (body == null || body.isEmpty()) return "";
+        StringBuilder notes = new StringBuilder();
+        char fence = 0;
+        int fenceLength = 0;
+        for (String line : body.split("\r\n|\n|\r")) {
+            String stripped = line.trim();
+            char first = stripped.isEmpty() ? 0 : stripped.charAt(0);
+            if (first == '`' || first == '~') {
+                int length = 0;
+                while (length < stripped.length() && stripped.charAt(length) == first) length++;
+                if (length >= 3) {
+                    if (fence == 0) { fence = first; fenceLength = length; }
+                    else if (fence == first && length >= fenceLength && stripped.substring(length).trim().isEmpty()) fence = 0;
+                    continue;
+                }
+            }
+            if (fence != 0 || !line.startsWith("- ")) continue;
+            String entry = line.substring(2).trim();
+            if (entry.isEmpty() || RELEASE_METADATA.matcher(entry).find()) continue;
+            if (notes.length() != 0) notes.append('\n');
+            notes.append("- ").append(entry);
+            if (notes.length() > 6000) return notes.substring(0, 6000) + "…";
+        }
+        return notes.toString();
     }
 
     private static String encode(String value) {

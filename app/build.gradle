@@ -5,6 +5,7 @@ plugins {
 dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
+    implementation 'androidx.exifinterface:exifinterface:1.4.2'
     implementation 'io.noties.markwon:core:4.6.2'
     implementation 'io.noties.markwon:ext-tables:4.6.2'
 }
@@ -21,8 +22,12 @@ android {
         applicationId 'studio.deepsink.study'
         minSdk 24
         targetSdk 34
-        versionCode 24
-        versionName 'v1.2.0'
+        versionCode 25
+        versionName 'v1.2.1'
+    }
+
+    bundle {
+        language { enableSplit = false }
     }
 
     buildTypes {

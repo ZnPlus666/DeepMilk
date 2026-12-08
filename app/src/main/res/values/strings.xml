@@ -5,4 +5,5 @@
     <string name="about_repository_url" translatable="false">https://github.com/ZnPlus666/DeepMilk</string>
     <string name="about_project_license_name" translatable="false">MIT</string>
     <string name="about_project_license_asset" translatable="false">licenses/DeepMilk-MIT.txt</string>
+    <string name="prompt_editor_hint">输入提示词</string>
 </resources>

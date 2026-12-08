@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="about_description">An Android app blending Milk Frog style with a native experience</string>
+    <string name="prompt_editor_hint">Enter prompt</string>
 </resources>
