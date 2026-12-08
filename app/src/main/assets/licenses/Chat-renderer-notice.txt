@@ -1,0 +1,6 @@
+The reply renderer uses the MIT-licensed components from deepseek-ai/chat-demo.
+The files in renderer/upstream are kept byte-for-byte as supplied by the upstream
+main branch downloaded for this project. Its license is in Chat-Demo-MIT.txt.
+Android-specific translation, clipboard, theme and size reporting are in
+renderer/adapters. The original parser, React components, KaTeX, Prism, Mermaid,
+CSS and font resources are bundled locally and work without a CDN.

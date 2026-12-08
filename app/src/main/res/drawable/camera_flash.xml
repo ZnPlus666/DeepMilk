@@ -1,0 +1,4 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Official DeepSeek ic_flash_on_fill_24 (res/Zy.xml). -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M19.643,10.408L10.342,21.815C10.034,22.193 9.424,21.924 9.495,21.441L10.46,14.926C10.503,14.636 10.278,14.375 9.985,14.375L4.729,14.375C4.325,14.375 4.101,13.906 4.357,13.592L13.658,2.185C13.966,1.807 14.576,2.076 14.505,2.559L13.54,9.074C13.497,9.364 13.722,9.624 14.015,9.624L19.271,9.624C19.676,9.624 19.899,10.094 19.643,10.408Z" />
+</vector>

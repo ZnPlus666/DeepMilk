@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <attr name="studyDark" format="boolean" />
+    <attr name="studyMilk" format="boolean" />
+    <attr name="studyOnAccent" format="color" />
+
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="studyDark">false</item>
+        <item name="studyMilk">false</item>
+        <item name="studyOnAccent">#FFFFFF</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:windowBackground">#FFFFFF</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@android:color/transparent</item>
+        <item name="android:colorAccent">#426EFE</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="27">true</item>
+    </style>
+
+    <style name="AppTheme_Dark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="studyDark">true</item>
+        <item name="studyMilk">false</item>
+        <item name="studyOnAccent">#FFFFFF</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">#0F0F0F</item>
+        <item name="android:windowBackground">#0F0F0F</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@android:color/transparent</item>
+        <item name="android:colorAccent">#507BF2</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="27">false</item>
+    </style>
+    <style name="AppTheme.Milk" parent="AppTheme">
+        <item name="studyMilk">true</item>
+        <item name="studyOnAccent">#111008</item>
+        <item name="android:colorAccent">#FBC616</item>
+        <item name="android:textColorHighlight">#42FBC616</item>
+    </style>
+
+    <style name="AppTheme_Dark.Milk" parent="AppTheme_Dark">
+        <item name="studyMilk">true</item>
+        <item name="studyOnAccent">#111008</item>
+        <item name="android:colorAccent">#ECC000</item>
+        <item name="android:textColorHighlight">#3DFBC616</item>
+    </style>
+</resources>

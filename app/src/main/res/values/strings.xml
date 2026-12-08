@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">DeepMilk</string>
+    <string name="about_description">一款融合奶蛙风格与原生体验的Android APP</string>
+    <string name="about_repository_url" translatable="false">https://github.com/ZnPlus666/DeepMilk</string>
+    <string name="about_project_license_name" translatable="false">MIT</string>
+    <string name="about_project_license_asset" translatable="false">licenses/DeepMilk-MIT.txt</string>
+</resources>
