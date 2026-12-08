@@ -1,0 +1,26 @@
+{
+  "name": "deepmilk-chat-demo-renderer",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test --test-concurrency=1 test/renderer.test.mjs"
+  },
+  "dependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "clsx": "2.1.1",
+    "katex": "0.16.22",
+    "prismjs": "1.30.0",
+    "mermaid": "11.10.1",
+    "mdast-util-find-and-replace": "3.0.2",
+    "mdast-util-from-markdown": "2.0.3",
+    "mdast-util-gfm": "3.1.0",
+    "mdast-util-math": "3.0.0",
+    "micromark-extension-gfm": "3.0.0",
+    "micromark-extension-llm-math": "3.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}

@@ -1,0 +1,137 @@
+html, body {margin:0;padding:0;background:transparent;overflow:hidden}
+body {-webkit-text-size-adjust:100%}
+#root {display:flow-root; padding:4px 0}
+button, a {-webkit-tap-highlight-color:transparent}
+
+.ds-markdown a:not(.ds-a):is(:hover, :focus, :active, :visited) {
+  text-decoration: none;
+}
+
+.md-code-block-banner {
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+button[data-code-copy]:is(:active, :hover) {
+  background-color: transparent;
+}
+
+:is(.markdown-table-wrapper, .ds-markdown-math, .md-code-block > pre, .md-mermaid-diagram) {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+:is(.markdown-table-wrapper, .ds-markdown-math, .md-code-block > pre, .md-mermaid-diagram)::-webkit-scrollbar {
+  display: none;
+}
+
+.deepmilk-horizontal-thumb {
+  position: fixed;
+  z-index: 2;
+  top: 0;
+  left: 0;
+  height: 4px;
+  border-radius: 2px;
+  background: #4e7877;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms ease-in-out;
+}
+
+body.dark .deepmilk-horizontal-thumb { background: #a2a2a2; }
+
+.deepmilk-horizontal-thumb[data-scrolling] {
+  opacity: .55;
+  transition: none;
+}
+
+body {
+  --deepmilk-selection: rgba(77, 128, 245, .23);
+  --deepmilk-selection-handle: #4f7af3;
+  --deepmilk-selection-outline: rgba(42, 79, 160, .16);
+}
+
+body.milk {
+  --dsw-alias-brand-text: #a38f00;
+  --deepmilk-selection: rgba(251, 198, 22, .26);
+  --deepmilk-selection-handle: #a98900;
+  --deepmilk-selection-outline: rgba(33, 30, 18, .16);
+}
+
+body.milk.dark {
+  --dsw-alias-brand-text: #ffda55;
+  --deepmilk-selection: rgba(251, 198, 22, .24);
+  --deepmilk-selection-handle: #ecc000;
+}
+
+[data-latex] {
+  display: inline-block;
+  -webkit-user-select: all;
+  user-select: all;
+}
+
+.ds-markdown-math.katex-display > [data-latex] {
+  display: block;
+  width: max-content;
+  margin-inline: auto;
+}
+
+[data-latex] .katex-mathml {
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.deepmilk-selection {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.deepmilk-selection span {
+  position: absolute;
+  background: var(--deepmilk-selection);
+}
+
+.deepmilk-selection button {
+  pointer-events: auto;
+  border: 0;
+  font: inherit;
+}
+
+button.deepmilk-selection-handle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 24px;
+  height: 30px;
+  padding: 0;
+  background: transparent;
+  touch-action: none;
+}
+
+.deepmilk-selection-handle::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 3px;
+  width: 16px;
+  height: 18px;
+  border-radius: 2px 9px 9px 9px;
+  background: var(--deepmilk-selection-handle);
+  box-shadow: inset 0 0 0 1px var(--deepmilk-selection-outline);
+  transform: scale(var(--handle-x, 1), var(--handle-y, 1));
+}
+
+.deepmilk-selection-handle[data-leftward]::after {
+  left: 5px;
+  --handle-x: -1;
+}
+
+.deepmilk-selection-handle[data-upward]::after {
+  top: auto;
+  bottom: 0;
+  --handle-y: -1;
+}
+.deepmilk-selection[data-dragging] button { pointer-events: none; }

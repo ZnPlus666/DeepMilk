@@ -1,0 +1,3 @@
+const zh: Record<string,string> = {copy:'复制',copied:'已复制',copyFailed:'复制失败',mermaidSwitchLabel:'图表显示方式',mermaidDiagram:'图表',mermaidCode:'代码',mermaidEmpty:'图表内容为空',mermaidRenderFail:'图表语法有误',mermaidLoading:'正在绘制图表…'}
+const en: Record<string,string> = {copy:'Copy',copied:'Copied',copyFailed:'Copy failed',mermaidSwitchLabel:'Diagram display',mermaidDiagram:'Diagram',mermaidCode:'Code',mermaidEmpty:'The diagram is empty',mermaidRenderFail:'Invalid diagram syntax',mermaidLoading:'Rendering diagram…'}
+export const useTranslate = () => (key:string) => (document.documentElement.lang === 'en' ? en : zh)[key] ?? key
