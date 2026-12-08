@@ -1,0 +1,18 @@
+/.gradle/
+/.idea/
+/.local-build/
+/local.properties
+**/build/
+*.iml
+/renderer/node_modules/
+# Private signing material and local exports never belong in the public source tree.
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.dpapi
+.env
+.env.*
+!/.env.example
+*.apk
+*.aab
