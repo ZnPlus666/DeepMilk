@@ -105,7 +105,7 @@ final class DeepSeekHttp {
     static JSONObject upload(AdvancedApi.Kind kind, URI url, String key, String purpose, String filename, String contentType,
                              InputStream bytes, long length, boolean expires, int timeout,
                              DeepSeekClient.Request request, Runnable uploaded) throws IOException, JSONException {
-        String boundary = "Deepsink-" + UUID.randomUUID();
+        String boundary = "DeepMilk-" + UUID.randomUUID();
         StringBuilder fields = new StringBuilder();
         AdvancedApi.Plan plan = AdvancedApi.custom(kind) ? AdvancedApi.prepare(kind, url, key, new JSONObject(),
                 Map.of("Purpose", purpose == null ? "" : purpose, "File Name", filename)) : null;

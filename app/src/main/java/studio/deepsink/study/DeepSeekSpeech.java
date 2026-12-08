@@ -21,7 +21,7 @@ import java.util.function.Consumer;
 final class DeepSeekSpeech {
     static final String NO_TEXT = "未识别到文字";
     private static final ScheduledExecutorService deadlines = Executors.newSingleThreadScheduledExecutor(task -> {
-        Thread thread = new Thread(task, "deepsink-asr-deadline");
+        Thread thread = new Thread(task, "deepmilk-asr-deadline");
         thread.setDaemon(true);
         return thread;
     });
@@ -65,14 +65,14 @@ final class DeepSeekSpeech {
                 if (upload != null) upload.close();
             }
             if (!request.isCancelled() && finished.compareAndSet(false, true)) done.accept(text, error);
-        }, "deepsink-asr").start();
+        }, "deepmilk-asr").start();
         return request;
     }
 
     static DeepSeekClient.Request play(ProfileStore.Credentials credentials, String text, String voice,
                                        Runnable started, Consumer<String> finished) {
         DeepSeekClient.Request request = new DeepSeekClient.Request();
-        new Thread(() -> playStream(credentials, text, voice, request, started, finished), "deepsink-tts").start();
+        new Thread(() -> playStream(credentials, text, voice, request, started, finished), "deepmilk-tts").start();
         return request;
     }
 

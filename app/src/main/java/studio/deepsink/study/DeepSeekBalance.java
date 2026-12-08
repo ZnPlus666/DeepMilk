@@ -27,7 +27,7 @@ final class DeepSeekBalance {
                 // A balance label is available only when the configured service supplies a valid balance.
             }
             if (!request.isCancelled()) onFinished.accept(label);
-        }, "deepsink-balance").start();
+        }, "deepmilk-balance").start();
         return request;
     }
 

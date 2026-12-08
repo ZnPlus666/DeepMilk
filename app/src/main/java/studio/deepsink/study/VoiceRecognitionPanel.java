@@ -21,7 +21,7 @@ import static studio.deepsink.study.Ui.*;
 /** Shows recognition and the single retained recording without occupying chat layout space. */
 final class VoiceRecognitionPanel extends FrameLayout {
     private static final ExecutorService files = Executors.newSingleThreadExecutor(task -> {
-        Thread thread = new Thread(task, "deepsink-voice-drafts");
+        Thread thread = new Thread(task, "deepmilk-voice-drafts");
         thread.setDaemon(true);
         return thread;
     });

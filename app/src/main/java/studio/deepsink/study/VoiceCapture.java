@@ -26,7 +26,7 @@ final class VoiceCapture {
     }
 
     private VoiceCapture(Context context, Consumer<VoiceCapture> failed) {
-        worker = new Thread(() -> capture(context, failed), "deepsink-mic");
+        worker = new Thread(() -> capture(context, failed), "deepmilk-mic");
         worker.start();
     }
 
@@ -99,6 +99,6 @@ final class VoiceCapture {
         new Thread(() -> {
             try { worker.join(); result.accept(new Result(audio, error)); }
             catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
-        }, "deepsink-mic-finish").start();
+        }, "deepmilk-mic-finish").start();
     }
 }

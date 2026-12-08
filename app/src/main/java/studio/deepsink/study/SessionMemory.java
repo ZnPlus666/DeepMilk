@@ -38,7 +38,7 @@ final class SessionMemory {
             } catch (IOException | JSONException | GeneralSecurityException | IllegalArgumentException ignored) {
                 // Memory extraction is independent of the reply and may be unavailable on some endpoints.
             }
-        }, "deepsink-session-memory").start();
+        }, "deepmilk-session-memory").start();
     }
 
     private static List<String> fetch(ProfileStore.Credentials credentials, String userText, String existing)

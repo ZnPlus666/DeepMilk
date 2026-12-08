@@ -648,7 +648,7 @@ final class ChatStore {
             } catch (IOException | JSONException | GeneralSecurityException | IllegalArgumentException failure) {
                 ui.post(() -> finishCompaction(session, automatic, notice, AppLanguage.text("上下文压缩失败，可稍后重试")));
             }
-        }, "deepsink-context-compaction").start();
+        }, "deepmilk-context-compaction").start();
     }
 
     private void saveCompaction(Session session, long revision, ContextCompaction.Checkpoint result, boolean automatic,

@@ -87,7 +87,7 @@ final class DeepSeekClient {
             HttpURLConnection active = connection;
             if (active != null) {
                 // Closing a response stream can block while a TLS read is in progress.
-                new Thread(active::disconnect, "deepsink-cancel").start();
+                new Thread(active::disconnect, "deepmilk-cancel").start();
             }
         }
     }
@@ -96,7 +96,7 @@ final class DeepSeekClient {
                          ChatDocuments documents, Options options, Listener listener) {
         Request request = new Request();
         new Thread(() -> run(request, credentials, turns, promptIndex, images, documents, options, listener),
-                "deepsink-chat").start();
+                "deepmilk-chat").start();
         return request;
     }
 

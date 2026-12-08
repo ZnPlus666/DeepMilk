@@ -17,7 +17,7 @@
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:icon="@drawable/deepsink_launcher"
+        android:icon="@drawable/deepmilk_launcher"
         android:label="@string/app_name"
         android:theme="@style/AppTheme">
         <provider
@@ -41,7 +41,7 @@
         <activity-alias
             android:name=".GitHubLauncher"
             android:exported="true"
-            android:icon="@drawable/deepsink_launcher"
+            android:icon="@drawable/deepmilk_launcher"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
