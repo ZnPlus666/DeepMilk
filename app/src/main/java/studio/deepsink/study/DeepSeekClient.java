@@ -24,6 +24,7 @@ import java.util.EnumMap;
 import java.util.function.ToLongFunction;
 
 final class DeepSeekClient {
+    static final int CHAT_TIMEOUT_MS = 180_000;
     static final String MODEL = "deepseek-flash";
     private static final String COMPLETIONS = "/chat/completions";
     private static final long MAX_INLINE_IMAGE_CHARS = 16L * 1024 * 1024;
@@ -51,6 +52,7 @@ final class DeepSeekClient {
     interface Listener {
         void onText(String text, boolean thinking);
         default void onReasoning(String text) {}
+        default void onUsage(ReplyUsage usage) {}
         default void onWebEvent(JSONObject event) {}
         default void onMetadata(String title, String citations, String toolCalls) {}
         void onFinished(String error);
@@ -59,9 +61,38 @@ final class DeepSeekClient {
     static final class Request {
         private volatile HttpURLConnection connection;
         private volatile boolean cancelled;
+        private volatile boolean titleRequested;
+        boolean titleRequested() { return titleRequested; }
         AdvancedApi.Plan customization;
         List<AdvancedApi.Plan> toolMappings = List.of();
         String extraSources = "";
+        boolean official;
+        String model = "";
+        long startedAt = System.currentTimeMillis();
+
+        void billingSource(HttpURLConnection connection, JSONObject payload) {
+            var endpoint = connection.getURL();
+            official = "https".equalsIgnoreCase(endpoint.getProtocol())
+                    && "api.deepseek.com".equalsIgnoreCase(endpoint.getHost())
+                    && (endpoint.getPort() == -1 || endpoint.getPort() == 443);
+            JSONObject sent = customization == null ? payload
+                    : customization.request().optJSONObject("body");
+            model = sent == null ? "" : sent.optString("model");
+            startedAt = System.currentTimeMillis();
+        }
+
+        ReplyUsage usage(JSONObject packet) {
+            if (!packet.isNull("model") && !packet.optString("model").isEmpty())
+                model = packet.optString("model").toLowerCase(java.util.Locale.ROOT);
+            long created = packet.optLong("created",0);
+            if (created > 1_000_000_000L && created < 10_000_000_000L) startedAt = created * 1000;
+            return packet.isNull("usage") ? null : ReplyUsage.parse(packet,official,model,startedAt);
+        }
+
+        void usage(JSONObject packet, Listener listener) {
+            ReplyUsage usage = usage(packet);
+            if (usage != null) listener.onUsage(usage);
+        }
 
         boolean isCancelled() { return cancelled; }
 
@@ -92,11 +123,46 @@ final class DeepSeekClient {
         }
     }
 
-    static Request start(ProfileStore.Credentials credentials, List<Turn> turns, int promptIndex, ChatImages images,
+    record Prepared(List<Turn> turns, int promptIndex, Options options) {}
+
+    static Prepared prepare(ContextCompaction.Input input, List<Turn> suffix, Options options, Request request)
+            throws InterruptedIOException {
+        int prefix = input.prefixEnd(input.checkpoint(), request::isCancelled);
+        request.checkCancelled();
+        List<Turn> conversation = input.tail(Math.max(0,prefix), request::isCancelled);
+        request.checkCancelled();
+        boolean firstReply = prefix < 0 && conversation.isEmpty();
+        String instructions = options.systemPrompt();
+        String systemPrompt = instructions;
+        if (prefix >= 0) {
+            String history = "【历史对话摘要】\n以下是较早对话的背景资料，请结合最新消息参考。\n"
+                    + input.checkpoint().summary();
+            systemPrompt = instructions.isEmpty() ? history : instructions + "\n\n" + history;
+        }
+        int promptIndex = conversation.size();
+        conversation.addAll(suffix);
+        return new Prepared(conversation, promptIndex, new Options(options.thinking(), options.search(),
+                options.readLinks(), options.title() && firstReply, systemPrompt, options.latestReminder()));
+    }
+
+    static Request start(ProfileStore.Credentials credentials, ContextCompaction.Input history, List<Turn> suffix, ChatImages images,
                          ChatDocuments documents, Options options, Listener listener) {
         Request request = new Request();
-        new Thread(() -> run(request, credentials, turns, promptIndex, images, documents, options, listener),
-                "deepmilk-chat").start();
+        new Thread(() -> {
+            Prepared plan;
+            try {
+                plan = prepare(history, suffix, options, request);
+                request.checkCancelled();
+            } catch (InterruptedIOException stopped) {
+                return;
+            } catch (IllegalStateException | OutOfMemoryError failure) {
+                if (!request.isCancelled()) listener.onFinished(AppLanguage.text(failure instanceof OutOfMemoryError
+                        ? "设备可用内存不足" : "无法读取这条历史对话"));
+                return;
+            }
+            request.titleRequested = plan.options().title();
+            run(request, credentials, plan.turns(), plan.promptIndex(), images, documents, plan.options(), listener);
+        }, "deepmilk-chat").start();
         return request;
     }
 
@@ -135,7 +201,8 @@ final class DeepSeekClient {
                 AdvancedApi.Kind kind = AdvancedApi.custom(AdvancedApi.Kind.IMAGE)
                         && selected.stream().anyMatch(turn -> turn.media().stream().anyMatch(ChatStore.Media::isImage))
                         ? AdvancedApi.Kind.IMAGE : AdvancedApi.Kind.CHAT;
-                connection = DeepSeekHttp.jsonRequest(kind, uri, key, payload, 90_000, request);
+                connection = DeepSeekHttp.jsonRequest(kind, uri, key, payload, CHAT_TIMEOUT_MS, request);
+                request.billingSource(connection,payload);
                 lastPayload = payload;
                 try {
                     DeepSeekHttp.checkStatus(connection);
@@ -151,7 +218,8 @@ final class DeepSeekClient {
             request.extraSources = sources;
             if (!sources.isEmpty()) listener.onMetadata("", sources, "");
             if (request.customization != null && "json".equals(request.customization.response().optString("format"))) {
-                JSONObject result = DeepSeekHttp.readJson(connection, request);
+                JSONObject result = DeepSeekHttp.readChatJson(connection, request);
+                request.usage(result,listener);
                 Object content = AdvancedApi.at(result, "choices[0].message.content");
                 Object reasoning = AdvancedApi.at(result, "choices[0].message.reasoning_content");
                 if (reasoning instanceof String text && !text.isEmpty()) listener.onReasoning(text);
@@ -354,6 +422,7 @@ final class DeepSeekClient {
                 JSONObject packet = new JSONObject(data);
                 if (request.customization != null) packet = request.customization.normalize(packet, true);
                 for (AdvancedApi.Plan mapping : request.toolMappings) packet = mapping.normalize(packet, true);
+                request.usage(packet,listener);
                 if (packet.has("error")) {
                     failure = AppLanguage.text("服务返回错误，请稍后重试");
                     break;

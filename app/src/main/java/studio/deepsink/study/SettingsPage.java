@@ -353,6 +353,8 @@ final class SettingsPage extends FrameLayout {
                 () -> showTextEditor(Field.KEY));
 
         LinearLayout features = group(body, AppLanguage.text("功能设置"));
+        addFeatureSwitch(features, AppLanguage.text("发送日期、位置和语言"), ProfileStore.SEND_REMINDER,
+                AppLanguage.text("位置按账号管理中的设置发送"));
         TextView promptStatus = summary(profile.globalPrompt().isEmpty() ? AppLanguage.text("未设置") : AppLanguage.text("已设置"));
         row(features, 0, AppLanguage.text("全局提示词"), promptStatus, () -> showGlobalPromptEditor(promptStatus));
         addFeatureSwitch(features, AppLanguage.text("会话提示词"), ProfileStore.SESSION_PROMPT_ENABLED, AppLanguage.text("可在会话菜单中管理"));
@@ -411,7 +413,7 @@ final class SettingsPage extends FrameLayout {
         toggle.setSwitchPadding(dp(c, 10));
         toggle.setBackground(ripple(c, 0, 12));
         tintSwitch(toggle, skin);
-        toggle.setChecked(preferences.getBoolean(preference, false));
+        toggle.setChecked(preferences.getBoolean(preference, ProfileStore.SEND_REMINDER.equals(preference)));
         toggle.setOnCheckedChangeListener((button, enabled) -> {
             preferences.edit().putBoolean(preference, enabled).apply();
             if (enabled) showNotice.accept(enabledNotice);
@@ -626,13 +628,16 @@ final class SettingsPage extends FrameLayout {
         return dialogCard(getContext(), label);
     }
 
-    private static LinearLayout dialogCard(Context c, String label) {
+    static LinearLayout dialogCard(Context c, String label) {
+        return dialogCard(c, text(c, AppLanguage.text(label), 16, colors(c).ink, true));
+    }
+
+    static LinearLayout dialogCard(Context c, TextView title) {
         Colors skin = colors(c);
         LinearLayout body = new LinearLayout(c);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setBackground(round(c, skin.card, 20, 0));
         body.setClipToOutline(true);
-        TextView title = text(c, AppLanguage.text(label), 16, skin.ink, true);
         title.setGravity(Gravity.CENTER);
         body.addView(title, linear(c, MATCH, 61));
         return body;
@@ -642,7 +647,7 @@ final class SettingsPage extends FrameLayout {
         showCardDialog(this, dialog, body, showKeyboard);
     }
 
-    private static void showCardDialog(View parent, Dialog dialog, LinearLayout body, boolean showKeyboard) {
+    static void showCardDialog(View parent, Dialog dialog, LinearLayout body, boolean showKeyboard) {
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
         dialog.setContentView(body);
         if (showKeyboard && dialog.getWindow() != null) {

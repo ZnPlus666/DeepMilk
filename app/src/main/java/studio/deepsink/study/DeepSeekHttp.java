@@ -165,12 +165,21 @@ final class DeepSeekHttp {
     }
 
     static JSONObject readJson(HttpURLConnection connection) throws IOException, JSONException {
+        return readJson(connection, 1024 * 1024);
+    }
+
+    static JSONObject readChatJson(HttpURLConnection connection, DeepSeekClient.Request request) throws IOException, JSONException {
+        JSONObject raw = readJson(connection, 8 * 1024 * 1024);
+        return request.customization == null ? raw : request.customization.normalize(raw, false);
+    }
+
+    private static JSONObject readJson(HttpURLConnection connection, int limit) throws IOException, JSONException {
         checkStatus(connection);
         try (InputStream input = connection.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[4096];
             int count;
             while ((count = input.read(buffer)) != -1) {
-                if (out.size() + count > 1024 * 1024) throw new IOException("Unexpected response size");
+                if (out.size() + count > limit) throw new IOException("Unexpected response size");
                 out.write(buffer, 0, count);
             }
             return new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));

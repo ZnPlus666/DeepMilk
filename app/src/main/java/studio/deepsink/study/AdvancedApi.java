@@ -81,10 +81,40 @@ final class AdvancedApi {
     }
 
     static void initialize(SharedPreferences stored) { preferences = stored; }
+    // The old standalone key remains readable until this template is saved or reset.
+    static String inputName(Kind kind) {
+        return kind == Kind.MEMORY ? "Memory Input" : kind == Kind.COMPACTION ? "Compaction Input" : null;
+    }
+
+    static JSONArray promptMessages(Kind kind, String prompt) throws JSONException {
+        return new JSONArray()
+                .put(new JSONObject().put("role", "system").put("content", prompt))
+                .put(new JSONObject().put("role", "user").put("content", "<" + inputName(kind) + ">"));
+    }
+
+    static String defaultPrompt(Kind kind) {
+        return switch (kind) {
+            case MEMORY -> SessionMemory.EXTRACTION_RULES;
+            case COMPACTION -> ContextCompaction.INSTRUCTIONS;
+            default -> throw new IllegalArgumentException("No system prompt for " + kind);
+        };
+    }
+
+    static String promptKey(Kind kind) { return "advancedPrompt." + kind.name(); }
+
+    static String systemPrompt(Kind kind) {
+        SharedPreferences stored = preferences;
+        if (stored != null && stored.getBoolean(ENABLED, false)) {
+            String value = stored.getString(promptKey(kind), "").trim();
+            if (!value.isEmpty()) return value;
+        }
+        return defaultPrompt(kind);
+    }
+
     static boolean custom(Kind kind) {
         return preferences != null && preferences.getBoolean(ENABLED, false) && customized(preferences, kind);
     }
-    static boolean customized(SharedPreferences stored, Kind kind) { return stored.contains(key(kind)); }
+    static boolean customized(SharedPreferences stored, Kind kind) { return stored.contains(key(kind)) || (inputName(kind) != null && stored.contains(promptKey(kind))); }
     private static String key(Kind kind) { return "advancedApi." + kind.name(); }
     static String cacheIdentity(Kind kind) {
         return custom(kind) ? preferences.getString(key(kind), "") : "";
@@ -92,23 +122,36 @@ final class AdvancedApi {
 
     static Template load(SharedPreferences stored, Kind kind) throws JSONException {
         String value = stored.getString(key(kind), "");
-        if (value.isEmpty()) return defaults(kind);
-        JSONObject json = new JSONObject(value);
-        return new Template(json.getJSONObject("request"), json.getJSONObject("response"));
+        JSONObject json = value.isEmpty() ? null : new JSONObject(value);
+        Template template = json == null ? defaults(kind)
+                : new Template(json.getJSONObject("request"), json.getJSONObject("response"));
+        if (inputName(kind) != null) {
+            JSONObject body = template.request().optJSONObject("body");
+            if (body != null && (json == null || "<Messages>".equals(body.opt("messages")))) {
+                String prior = stored.getString(promptKey(kind), "").trim();
+                body.put("messages", promptMessages(kind, prior.isEmpty() ? defaultPrompt(kind) : prior));
+            }
+        }
+        return template;
     }
 
     static boolean save(SharedPreferences stored, Kind kind, String request, String response) throws JSONException {
         Template template = validate(kind, request, response);
         Template original = defaults(kind);
+        SharedPreferences.Editor edit = stored.edit();
+        if (inputName(kind) != null && template.request().optJSONObject("body") != null
+                && template.request().getJSONObject("body").optJSONArray("messages") != null) {
+            edit.remove(promptKey(kind));
+        }
         if (template.request().toString().equals(original.request().toString())
                 && template.response().toString().equals(original.response().toString())) {
-            return stored.edit().remove(key(kind)).commit();
+            return edit.remove(key(kind)).commit();
         }
-        return stored.edit().putString(key(kind), new JSONObject().put("request", template.request())
+        return edit.putString(key(kind), new JSONObject().put("request", template.request())
                 .put("response", template.response()).toString()).commit();
     }
 
-    static boolean reset(SharedPreferences stored, Kind kind) { return stored.edit().remove(key(kind)).commit(); }
+    static boolean reset(SharedPreferences stored, Kind kind) { return stored.edit().remove(key(kind)).remove(promptKey(kind)).commit(); }
 
     static Template defaults(Kind kind) throws JSONException {
         String mode = kind.tool() ? "chat_tool" : "request";
@@ -134,8 +177,8 @@ final class AdvancedApi {
             requestBody = body.put("text", "<Text>").put("voice_id", "<Voice>")
                     .put("format", "pcm").put("filter_markdown", true);
         } else if (kind == Kind.MEMORY || kind == Kind.COMPACTION) {
-            requestBody = body.put("model", "<Model>").put("messages", "<Messages>").put("stream", false)
-                    .put("max_tokens", kind == Kind.MEMORY ? 512 : 2048)
+            requestBody = body.put("model", "<Model>").put("messages", promptMessages(kind, defaultPrompt(kind))).put("stream", false)
+                    .put("max_tokens", kind == Kind.MEMORY ? SessionMemory.OUTPUT_TOKENS : ContextCompaction.OUTPUT_TOKENS)
                     .put("thinking", new JSONObject().put("type", "disabled"))
                     .put("response_format", new JSONObject().put("type", "json_object"));
         } else if (kind == Kind.BALANCE) {
@@ -150,8 +193,11 @@ final class AdvancedApi {
                     case FILE -> 150_000;
                     case BALANCE -> 6_000;
                     case ASR -> 60_000;
-                    case MEMORY, TITLE -> 25_000;
-                    case COMPACTION, SEARCH, LINK -> 45_000;
+                    case MEMORY -> SessionMemory.TIMEOUT_MS;
+                    case TITLE -> 25_000;
+                    case CHAT, IMAGE -> DeepSeekClient.CHAT_TIMEOUT_MS;
+                    case COMPACTION -> ContextCompaction.TIMEOUT_MS;
+                    case SEARCH, LINK -> 45_000;
                     default -> 90_000;
                 }).put("body", requestBody);
         JSONObject json = new JSONObject(), event = new JSONObject();
@@ -205,12 +251,12 @@ final class AdvancedApi {
         if (timeout < 1000 || timeout > 300_000) throw new JSONException(AppLanguage.text("timeout_ms 范围为 1000 至 300000"));
         if (!request.getString("encoding").equals(kind.upload() ? "multipart" : "json"))
             throw new JSONException(kind.upload() ? AppLanguage.text("文件上传应使用 multipart") : AppLanguage.text("该请求应使用 json"));
-        Matcher tokens = PLACEHOLDER.matcher(requestText);
-        while (tokens.find()) if (!VARIABLES.contains(tokens.group(1))) throw new JSONException(AppLanguage.text("未知占位符 ") + tokens.group());
         Map<String, Object> example = new LinkedHashMap<>();
         for (String token : VARIABLES) example.put(token, "example");
         example.put("API URL", "https://example.com/v1/chat/completions");
         example.put("Base URL", "https://example.com/v1");
+        if (inputName(kind) != null) example.put(inputName(kind), "example");
+        expand(request, example);
         checkUrl(URI.create((String) expand(request.getString("url"), example)));
         if (kind.upload()) {
             if (!(request.get("body") instanceof JSONObject fields)) throw new JSONException(AppLanguage.text("文件上传 body 应为对象"));
@@ -255,6 +301,7 @@ final class AdvancedApi {
         boolean custom = custom(kind);
         Template template = custom ? load(preferences, kind) : defaults(kind);
         Map<String, Object> values = bindings(uri, key, payload);
+        if (inputName(kind) != null) values.put(inputName(kind), values.get("Query"));
         values.putAll(extra);
         if (custom && (kind == Kind.CHAT || kind == Kind.IMAGE)) {
             values.put("Stream", "sse".equals(template.response().optString("format")));
@@ -434,7 +481,11 @@ final class AdvancedApi {
             JSONObject result = new JSONObject();
             for (Iterator<String> keys = object.keys(); keys.hasNext();) {
                 String key = keys.next();
-                result.put(key, expand(object.get(key), values));
+                // Treat roleplay tags and quoted placeholders in the editable system text literally.
+                boolean literal = key.equals("content") && "system".equals(object.optString("role"))
+                        && object.opt(key) instanceof String
+                        && (values.containsKey("Memory Input") || values.containsKey("Compaction Input"));
+                result.put(key, literal ? object.get(key) : expand(object.get(key), values));
             }
             return result;
         }
@@ -445,7 +496,10 @@ final class AdvancedApi {
         }
         if (!(source instanceof String text)) return source;
         Matcher match = PLACEHOLDER.matcher(text);
-        if (match.matches() && values.containsKey(match.group(1))) return values.get(match.group(1));
+        if (match.matches()) {
+            if (!values.containsKey(match.group(1))) throw new JSONException(AppLanguage.text("未知占位符 ") + text);
+            return values.get(match.group(1));
+        }
         StringBuffer result = new StringBuffer();
         while (match.find()) {
             if (!values.containsKey(match.group(1))) throw new JSONException(AppLanguage.text("未知占位符 ") + match.group());

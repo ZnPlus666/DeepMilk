@@ -10,7 +10,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
@@ -38,15 +37,17 @@ final class HistoryStorage {
     }
 
     boolean load(List<ChatStore.Session> sessions) throws IOException, JSONException {
-        byte[] contents;
-        try {
-            contents = read(index);
+        JSONArray entries = new JSONArray();
+        try (JsonReader r = new JsonReader(new InputStreamReader(new FileInputStream(index), StandardCharsets.UTF_8))) {
+            r.beginArray();
+            while (r.hasNext()) entries.put(HistoryJson.read(r,0));
+            r.endArray();
+            if (r.peek()!=JsonToken.END_DOCUMENT) throw new IOException("Invalid history index");
         } catch (FileNotFoundException missing) {
             if (index.exists()) throw missing;
             removeOrphans();
             return false;
         }
-        JSONArray entries = new JSONArray(new String(contents, StandardCharsets.UTF_8));
         Map<String, String> loaded = new LinkedHashMap<>();
         Map<String, JSONObject> loadedHeaders = new LinkedHashMap<>();
         for (int i = 0; i < entries.length(); i++) {
@@ -87,6 +88,7 @@ final class HistoryStorage {
         session.customTitle = header.getString("title");
         session.generatedTitle = header.getString("generatedTitle");
         session.notes = ChatStore.SessionNotes.read(header);
+        session.extras = ExtraUsage.read(header.optJSONArray("extraUsage"));
         session.compaction = ContextCompaction.Checkpoint.read(header.optJSONObject("contextCompaction"));
         var media = new java.util.ArrayList<ChatStore.Media>();
         JSONArray stored = header.getJSONArray("media");
@@ -106,7 +108,7 @@ final class HistoryStorage {
                 if (!session.hasMessages() || session.isDeferred()) continue;
                 String name = UUID.randomUUID() + ".json";
                 String previous = staged.put(session.id, name);
-                if (previous != null) record(previous).delete();
+                if (previous != null) HistoryPages.delete(record(previous));
                 writeRecord(name, session);
             }
             complete = true;
@@ -122,11 +124,12 @@ final class HistoryStorage {
 
     ChatStore.Session stage(ChatStore.Session header, String name, String title, List<ChatStore.Media> media,
                             StageWriter content) throws IOException {
-        write(record(name), writer -> {
+        write(record(name), true, writer -> {
             JsonWriter json = new JsonWriter(writer);
             content.write(json, header);
             json.flush();
         });
+        HistoryPages.build(record(name),true);
         header.deferMessages(this, name, title, media);
         return header;
     }
@@ -138,13 +141,16 @@ final class HistoryStorage {
         header.customTitle = session.customTitle;
         header.generatedTitle = session.generatedTitle;
         header.notes = session.notes;
+        header.extras = session.extras;
         header.compaction = session.compaction;
         header.deferMessages(this, name, session.defaultTitle(), ChatStore.mediaReferences(session));
         return header;
     }
 
     ChatStore.Session readRecord(String id, String name) throws IOException {
-        return readRecord(id, new FileInputStream(record(name)));
+        File source = record(name);
+        if (source.length() >= HistoryPages.THRESHOLD) return HistoryPages.open(source,id);
+        return readRecord(id, new FileInputStream(source));
     }
 
     ChatStore.Session readCurrent(String id) throws IOException {
@@ -152,6 +158,7 @@ final class HistoryStorage {
         synchronized (this) {
             String name = files.get(id);
             if (name == null) return null;
+            if (record(name).length() >= HistoryPages.THRESHOLD) return HistoryPages.open(record(name),id);
             input = new FileInputStream(record(name));
         }
         return readRecord(id, input);
@@ -177,6 +184,7 @@ final class HistoryStorage {
             ChatStore.writeRecord(json, session);
             json.flush();
         });
+        HistoryPages.build(record(name),false);
     }
 
     private static JSONObject metadata(ChatStore.Session session, JSONObject previous) throws JSONException {
@@ -193,6 +201,7 @@ final class HistoryStorage {
                 .put("title", session.customTitle).put("generatedTitle", session.generatedTitle)
                 .put("sessionPrompt", session.notes.prompt()).put("sessionMemory", session.notes.memory())
                 .put("defaultTitle", session.defaultTitle()).put("media", media);
+        if (session.extras != ExtraUsage.EMPTY) result.put("extraUsage",session.extras.json());
         if (session.compaction != null) result.put("contextCompaction", session.compaction.toJson());
         return result;
     }
@@ -217,7 +226,14 @@ final class HistoryStorage {
                 }
             }
         }
-        write(index, writer -> writer.write(entries.toString()));
+        write(index, writer -> {
+            writer.write('[');
+            for (int i=0;i<entries.length();i++) {
+                if (i!=0) writer.write(',');
+                writer.write(entries.getJSONArray(i).toString());
+            }
+            writer.write(']');
+        });
         Map<String, String> previous = files;
         files = next;
         headers = nextHeaders;
@@ -228,13 +244,13 @@ final class HistoryStorage {
     synchronized void discard(Map<String, String> staged) {
         Set<String> retained = new HashSet<>(files.values());
         for (String name : staged.values()) {
-            if (!retained.contains(name)) record(name).delete();
+            if (!retained.contains(name)) HistoryPages.delete(record(name));
         }
     }
 
     synchronized long bytes() {
         long total = index.length();
-        for (String name : files.values()) total += record(name).length();
+        for (String name : files.values()) total += record(name).length()+HistoryPages.index(record(name)).length();
         return total;
     }
 
@@ -243,32 +259,33 @@ final class HistoryStorage {
         if (records == null) return;
         Set<String> retained = new HashSet<>(files.values());
         for (File file : records) {
-            if (!retained.contains(file.getName())) file.delete();
+            if (!retained.contains(file.getName())) HistoryPages.delete(file);
+        }
+        File[] pages = directory.listFiles((dir,name) -> name.endsWith(".json.pages"));
+        if (pages != null) for (File page : pages) {
+            String name = page.getName().substring(0,page.getName().length()-6);
+            if (!retained.contains(name)) android.database.sqlite.SQLiteDatabase.deleteDatabase(page);
         }
     }
 
     private File record(String name) { return new File(directory, name); }
-
-    private static byte[] read(File source) throws IOException {
-        try (var input = new DataInputStream(new FileInputStream(source))) {
-            byte[] contents = new byte[input.available()];
-            input.readFully(contents);
-            return contents;
-        }
-    }
 
     private interface WriteContent {
         void write(OutputStreamWriter writer) throws IOException, JSONException;
     }
 
     private void write(File destination, WriteContent content) throws IOException {
+        write(destination, false, content);
+    }
+
+    private void write(File destination, boolean importing, WriteContent content) throws IOException {
         if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
             throw new IOException("Could not create chat history directory");
         }
         File temporary = File.createTempFile("pending-", ".tmp", directory);
         try {
             try (FileOutputStream stream = new FileOutputStream(temporary);
-                 OutputStreamWriter writer = new OutputStreamWriter(stream, StandardCharsets.UTF_8)) {
+                 OutputStreamWriter writer = new OutputStreamWriter(importing ? HistoryBudget.guard(directory,stream) : stream, StandardCharsets.UTF_8)) {
                 content.write(writer);
                 writer.flush();
                 stream.getFD().sync();

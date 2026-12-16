@@ -24,6 +24,7 @@ final class ProfileStore {
     static final String DEFAULT_NAME = "奶家人";
     static final String DEFAULT_ENDPOINT = "https://api.deepseek.com";
     static final String SESSION_PROMPT_ENABLED = "callSessionPromptEnabled";
+    static final String SEND_REMINDER = "callSendReminder";
     static final String SESSION_MEMORY_ENABLED = "callSessionMemoryEnabled";
     private static final String GLOBAL_PROMPT = "callGlobalPrompt";
     private static final String KEY_ALIAS = "deepsink.api-key";
@@ -92,7 +93,11 @@ final class ProfileStore {
         return AppLanguage.text(locationMode().label) + (locationMode() == LocationMode.OFF || location.isEmpty() ? "" : " · " + location);
     }
 
-    Credentials credentials() { return new Credentials(endpoint(), value("encryptedApiKey", "")); }
+    Credentials credentials() { return credentials(preferences); }
+
+    static Credentials credentials(SharedPreferences prefs) {
+        return new Credentials(prefs.getString("apiEndpoint", DEFAULT_ENDPOINT), prefs.getString("encryptedApiKey", ""));
+    }
 
     static final class Credentials {
         private final String endpoint;

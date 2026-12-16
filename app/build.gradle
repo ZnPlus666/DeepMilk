@@ -22,8 +22,8 @@ android {
         applicationId 'studio.deepsink.study'
         minSdk 24
         targetSdk 34
-        versionCode 25
-        versionName 'v1.2.1'
+        versionCode 26
+        versionName '1.2.2'
     }
 
     bundle {

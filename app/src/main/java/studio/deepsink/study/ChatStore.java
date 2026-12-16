@@ -47,6 +47,7 @@ final class ChatStore {
         String toolCalls = "";
         String citations = "";
         String reasoning = "";
+        ReplyUsage usage;
         long thinkingMillis;
         String continuation = "";
         final List<Media> media = new ArrayList<>();
@@ -81,13 +82,17 @@ final class ChatStore {
         }
 
         ReplyVersion snapshot() {
-            return new ReplyVersion(text, formatted, stopped, continuation, remote, replyError,
-                    toolCalls, citations, reasoning, thinkingMillis, createdAt);
+            return new ReplyVersion(text, formatted, stopped || pending, continuation, remote, replyError,
+                    toolCalls, citations, reasoning, thinkingMillis, createdAt, usage);
         }
 
         void selectVersion(int index) {
             ReplyVersion version = versions.get(index);
             versionIndex = index;
+            restore(version);
+        }
+
+        void restore(ReplyVersion version) {
             text = version.text;
             formatted = version.formatted;
             stopped = version.stopped;
@@ -97,6 +102,7 @@ final class ChatStore {
             toolCalls = version.toolCalls;
             citations = version.citations;
             reasoning = version.reasoning;
+            usage = version.usage;
             thinkingMillis = version.thinkingMillis;
             createdAt = version.createdAt;
         }
@@ -114,19 +120,21 @@ final class ChatStore {
 
     record ReplyVersion(String text, boolean formatted, boolean stopped,
                                 String continuation, boolean remote, String replyError,
-                                String toolCalls, String citations, String reasoning, long thinkingMillis, long createdAt) {
+                                String toolCalls, String citations, String reasoning, long thinkingMillis, long createdAt, ReplyUsage usage) {
         static ReplyVersion read(JSONObject value) {
             return new ReplyVersion(value.optString("text"), value.optBoolean("formatted"),
                     value.optBoolean("stopped"), value.optString("continuation"), value.optBoolean("remote"),
                     value.optString("replyError"), value.optString("toolCalls"), value.optString("citations"),
-                    value.optString("reasoning"), value.optLong("thinkingMillis"), value.optLong("createdAt"));
+                    value.optString("reasoning"), value.optLong("thinkingMillis"), value.optLong("createdAt"),
+                    ReplyUsage.read(value.optJSONObject("usage")));
         }
 
         JSONObject toJson() throws JSONException {
             return new JSONObject().put("text", text).put("formatted", formatted)
                     .put("stopped", stopped).put("continuation", continuation)
                     .put("remote", remote).put("replyError", replyError).put("toolCalls", toolCalls).put("citations", citations)
-                    .put("reasoning", reasoning).put("thinkingMillis", thinkingMillis).put("createdAt", createdAt);
+                    .put("reasoning", reasoning).put("thinkingMillis", thinkingMillis).put("createdAt", createdAt)
+                    .put("usage",usage == null ? null : usage.json());
         }
     }
 
@@ -140,13 +148,19 @@ final class ChatStore {
 
     static final class Session {
         final String id;
-        final List<Message> messages = new ArrayList<>();
+        List<Message> messages = new ArrayList<>();
+
+        void pinMessage(Message message) {
+            if (messages instanceof HistoryPages pages) pages.pin(message);
+        }
         long updatedAt;
         boolean pinned;
         String customTitle = "";
         String generatedTitle = "";
         SessionNotes notes = SessionNotes.EMPTY;
         ContextCompaction.Checkpoint compaction;
+        ExtraUsage extras = ExtraUsage.EMPTY;
+        Runnable usageChanged;
         private HistoryStorage deferredStore;
         private String deferredRecord;
         private String fallbackTitle;
@@ -179,6 +193,7 @@ final class ChatStore {
             loaded.pinned = pinned;
             loaded.notes = notes;
             loaded.compaction = compaction;
+            loaded.extras = extras;
             return loaded;
         }
 
@@ -191,6 +206,7 @@ final class ChatStore {
             snapshot.generatedTitle = generatedTitle;
             snapshot.notes = notes;
             snapshot.compaction = compaction;
+            snapshot.extras = extras;
             snapshot.deferMessages(deferredStore, deferredRecord, fallbackTitle, deferredMedia);
             return snapshot;
         }
@@ -204,6 +220,7 @@ final class ChatStore {
             snapshot.generatedTitle = generatedTitle;
             snapshot.notes = notes;
             snapshot.compaction = compaction;
+            snapshot.extras = extras;
             snapshot.fallbackTitle = defaultTitle();
             snapshot.metadataOnly = hasMessages();
             return snapshot;
@@ -213,13 +230,25 @@ final class ChatStore {
             Session snapshot = snapshotHeader();
             if (!isDeferred()) {
                 snapshot.metadataOnly = false;
-                copyMessages(messages, snapshot.messages);
+                if (messages instanceof HistoryPages pages) snapshot.messages = pages.snapshot();
+                else copyMessages(messages, snapshot.messages);
             }
             return snapshot;
         }
 
-        private static void copyMessages(List<Message> source, List<Message> target) {
-            for (Message original : source) {
+        private static List<Message> blankCopy(List<Message> source) {
+            return source instanceof HistoryPages pages ? pages.blankCopy() : new ArrayList<>(source.size());
+        }
+
+        static void copyMessages(List<Message> source, List<Message> target) {
+            record Batch(List<Message> from,List<Message> to) {}
+            var queue = new ArrayDeque<Batch>();
+            queue.push(new Batch(source,target));
+            while (!queue.isEmpty()) {
+                Batch batch = queue.pop();
+                for (int i=0; i<batch.from().size(); i++) {
+                if (batch.from() instanceof HistoryPages pages && pages.copyClean(i,batch.to())) continue;
+                Message original = batch.from().get(i);
                 Message copy = new Message(original.fromUser, original.text, original.createdAt);
                 copy.formatted = original.formatted;
                 copy.stopped = original.stopped;
@@ -229,6 +258,7 @@ final class ChatStore {
                 copy.toolCalls = original.toolCalls;
                 copy.citations = original.citations;
                 copy.reasoning = original.reasoning;
+                copy.usage = original.usage;
                 copy.thinkingMillis = original.thinkingMillis;
                 copy.continuation = original.continuation;
                 copy.media.addAll(original.media);
@@ -236,28 +266,29 @@ final class ChatStore {
                 copy.versionIndex = original.versionIndex;
                 copy.branchIndex = original.branchIndex;
                 original.replyBranches.forEach((version, tail) -> {
-                    List<Message> following = new ArrayList<>(tail.size());
-                    copyMessages(tail, following);
+                    List<Message> following = blankCopy(tail);
+                    queue.push(new Batch(tail,following));
                     copy.replyBranches.put(version, following);
                 });
                 for (UserBranch branch : original.branches) {
                     if (branch == null) {
                         copy.branches.add(null);
                     } else {
-                        List<Message> following = new ArrayList<>(branch.following().size());
-                        copyMessages(branch.following(), following);
+                        List<Message> following = blankCopy(branch.following());
+                        queue.push(new Batch(branch.following(),following));
                         copy.branches.add(new UserBranch(branch.text(), branch.createdAt(),
                                 new ArrayList<>(branch.media()), following));
                     }
                 }
-                target.add(copy);
+                batch.to().add(copy);
+                }
             }
         }
 
         void adoptMessages(Session loaded) {
             if (!isDeferred()) return;
             savedHeader = deferredSnapshot();
-            messages.addAll(loaded.messages);
+            messages = loaded.messages;
             deferredStore = null;
             deferredRecord = null;
             fallbackTitle = null;
@@ -269,7 +300,7 @@ final class ChatStore {
             deferMessages(savedHeader.deferredStore, savedHeader.deferredRecord,
                     savedHeader.fallbackTitle, savedHeader.deferredMedia);
             savedHeader = null;
-            messages.clear();
+            messages = new ArrayList<>();
             return true;
         }
 
@@ -292,7 +323,7 @@ final class ChatStore {
             prompt.createdAt = alternate.createdAt();
             prompt.media.clear();
             prompt.media.addAll(alternate.media());
-            messages.addAll(alternate.following());
+            restoreTail(alternate.following());
             prompt.branchIndex = index;
             prompt.branches.set(index, null);
         }
@@ -308,27 +339,39 @@ final class ChatStore {
             List<Message> alternate = reply.replyBranches.remove(index);
             boolean detached = saveReplyTail(reply);
             boolean restored = alternate != null && !alternate.isEmpty();
-            if (restored) messages.addAll(alternate);
+            if (restored) restoreTail(alternate);
             reply.selectVersion(index);
             return detached || restored;
         }
 
         private boolean saveReplyTail(Message reply) {
+            pinMessage(reply);
             int position = messages.indexOf(reply);
             if (position < 0) throw new IllegalArgumentException("Reply is outside the active branch");
-            List<Message> tail = messages.subList(position + 1, messages.size());
-            if (tail.isEmpty()) return false;
-            reply.replyBranches.put(reply.versionIndex, new ArrayList<>(tail));
-            tail.clear();
+            if (position + 1 == messages.size()) return false;
+            reply.replyBranches.put(reply.versionIndex, takeTail(position + 1));
             return true;
         }
 
         private void saveBranch(Message prompt) {
+            pinMessage(prompt);
             int position = messages.indexOf(prompt);
-            List<Message> tail = messages.subList(position + 1, messages.size());
+            if (position < 0) throw new IllegalArgumentException("Prompt is outside the active branch");
             prompt.branches.set(prompt.branchIndex, new UserBranch(prompt.text, prompt.createdAt,
-                    new ArrayList<>(prompt.media), new ArrayList<>(tail)));
+                    new ArrayList<>(prompt.media), takeTail(position + 1)));
+        }
+
+        private List<Message> takeTail(int start) {
+            if (messages instanceof HistoryPages pages) return pages.takeTail(start);
+            List<Message> tail = messages.subList(start,messages.size());
+            var detached = new ArrayList<>(tail);
             tail.clear();
+            return detached;
+        }
+
+        private void restoreTail(List<Message> tail) {
+            if (messages instanceof HistoryPages pages) pages.restoreTail(tail);
+            else messages.addAll(tail);
         }
 
         String title() {
@@ -412,6 +455,8 @@ final class ChatStore {
     private final Set<Session> resident = new java.util.LinkedHashSet<>();
     private final Set<Session> compacting = new HashSet<>();
     private Session activeConversation;
+    final ReplyJobs replies;
+    final Map<String,ChatPage.ComposerDraft> drafts = new LinkedHashMap<>();
     final SharedPreferences preferences;
     final ChatImages images;
     final ChatDocuments documents;
@@ -431,6 +476,7 @@ final class ChatStore {
 
     private ChatStore(Context context) {
         preferences = context.getSharedPreferences("study", Context.MODE_PRIVATE);
+        replies = new ReplyJobs(context, this);
         filesDir = context.getFilesDir();
         cacheDir = context.getCacheDir();
         images = new ChatImages(filesDir);
@@ -549,7 +595,8 @@ final class ChatStore {
         var iterator = resident.iterator();
         while (resident.size() > RESIDENT_CONVERSATIONS && iterator.hasNext()) {
             Session session = iterator.next();
-            if (session != activeConversation && session.unloadMessages()) iterator.remove();
+            if (session != activeConversation && !learning.containsKey(session)
+                    && replies.get(session)==null && session.unloadMessages()) iterator.remove();
         }
     }
 
@@ -603,18 +650,66 @@ final class ChatStore {
                 memory == null ? previous.memory() : memory), complete);
     }
 
-    void learnSessionMemory(Session session, Message source, ProfileStore.Credentials credentials) {
+    private record MemoryTurn(Message user, Message answer, long turn, String text, String reply,
+                              ProfileStore.Credentials account) {
+        boolean valid(Session s) {
+            int i = s.messages.indexOf(user);
+            return i >= 0 && i+1 < s.messages.size() && s.messages.get(i+1) == answer
+                    && text.equals(user.text) && reply.equals(answer.text) && !answer.pending;
+        }
+    }
+    private final Map<Session,ArrayDeque<MemoryTurn>> learning = new LinkedHashMap<>();
+
+    void learnSessionMemory(Session session, Message user, Message answer, ProfileStore.Credentials account) {
         if (!preferences.getBoolean(ProfileStore.SESSION_MEMORY_ENABLED, false)) return;
-        String userText = source.text;
+        var queue = learning.computeIfAbsent(session, ignored -> new ArrayDeque<>());
+        queue.addLast(new MemoryTurn(user, answer, answer.createdAt, user.text, answer.text, account));
+        if (queue.size() == 1) learnNext(session, queue);
+    }
+
+    private boolean canLearn(Session session, MemoryTurn turn) {
+        return preferences.getBoolean(ProfileStore.SESSION_MEMORY_ENABLED, false)
+                && sessions().contains(session) && turn.valid(session)
+                && turn.account().sameAccount(ProfileStore.credentials(preferences));
+    }
+
+    private void learnNext(Session session, ArrayDeque<MemoryTurn> queue) {
+        while (!queue.isEmpty() && !canLearn(session, queue.getFirst())) queue.removeFirst();
+        if (queue.isEmpty()) {
+            learning.remove(session);
+            trimResident();
+            return;
+        }
+        MemoryTurn turn = queue.getFirst();
         String existing = session.notes.memory();
-        SessionMemory.extract(credentials, userText, existing, additions -> ui.post(() ->
+        SessionMemory.extract(turn.account(), turn.text(), turn.reply(), existing,
+                usage -> collectUsage(session,turn.turn(),false,usage), result -> ui.post(() ->
                 updateSessionNotes(session, previous -> {
-                    if (!preferences.getBoolean(ProfileStore.SESSION_MEMORY_ENABLED, false)
-                            || !previous.memory().equals(existing)
-                            || !source.text.equals(userText)
-                            || (!session.isDeferred() && !session.messages.contains(source))) return previous;
-                    return new SessionNotes(previous.prompt(), SessionMemory.append(existing, additions));
-                }, saved -> {})));
+                    if (!previous.memory().equals(existing) || !canLearn(session, turn)) return previous;
+                    return new SessionNotes(previous.prompt(), result);
+                }, saved -> {
+                    queue.removeFirst();
+                    learnNext(session, queue);
+                })));
+    }
+
+    // Charge the originating turn even if a new message arrived, or the
+    // service returned an empty memory update. Never persist chat text here.
+    private void collectUsage(Session session,long turn,boolean compression,ReplyUsage usage) {
+        ui.post(() -> {
+            if (!sessions().contains(session)) return;
+            session.extras = session.extras.record(turn,compression,usage);
+            if (session.usageChanged != null) session.usageChanged.run();
+            writeSessionMetadata(ignored -> {});
+        });
+    }
+
+    static long lastReplyTime(List<Message> messages) {
+        for (int i=messages.size()-1;i>=0;i--) {
+            Message m = messages.get(i);
+            if (!m.fromUser && !m.pending && m.remote && !m.text.isEmpty()) return m.createdAt;
+        }
+        return 0;
     }
 
     void compactContext(Session session, ProfileStore.Credentials credentials, String instructions,
@@ -628,13 +723,19 @@ final class ChatStore {
         long revision = session.saveRevision;
         ContextCompaction.Checkpoint previous = session.compaction;
         Session deferred = session.isDeferred() ? session.deferredSnapshot() : null;
-        List<DeepSeekClient.Turn> loaded = deferred == null
-                ? ContextCompaction.history(session.messages, session.messages.size()) : null;
+        ContextCompaction.Input loaded = deferred == null
+                ? ContextCompaction.capture(session, session.messages.size()) : null;
+        long turn = loaded != null && loaded.pages()==null ? lastReplyTime(session.messages) : 0;
         new Thread(() -> {
             try {
-                List<DeepSeekClient.Turn> history = loaded;
-                if (deferred != null) {
+                List<DeepSeekClient.Turn> history;
+                long origin;
+                if (loaded != null) {
+                    origin = loaded.pages()==null ? turn : lastReplyTime(loaded.pages());
+                    history = loaded.read(() -> false);
+                } else {
                     List<Message> messages = deferred.readCopy().messages;
+                    origin = lastReplyTime(messages);
                     history = ContextCompaction.history(messages, messages.size());
                 }
                 ContextCompaction.Plan plan = ContextCompaction.plan(history, previous, instructions, automatic);
@@ -643,9 +744,11 @@ final class ChatStore {
                     return;
                 }
                 if (!automatic) ui.post(() -> notice.accept(AppLanguage.text("正在压缩上下文…")));
-                ContextCompaction.Checkpoint result = ContextCompaction.summarize(credentials, history, plan);
+                ContextCompaction.Checkpoint result = ContextCompaction.summarize(credentials, history, plan,
+                        usage -> collectUsage(session,origin,true,usage));
                 ui.post(() -> saveCompaction(session, revision, result, automatic, notice));
-            } catch (IOException | JSONException | GeneralSecurityException | IllegalArgumentException failure) {
+            } catch (IOException | JSONException | GeneralSecurityException | IllegalArgumentException
+                     | IllegalStateException | OutOfMemoryError failure) {
                 ui.post(() -> finishCompaction(session, automatic, notice, AppLanguage.text("上下文压缩失败，可稍后重试")));
             }
         }, "deepmilk-context-compaction").start();
@@ -655,11 +758,36 @@ final class ChatStore {
                                 Consumer<String> notice) {
         enqueueCommit(() -> {
             List<Session> current = sessions();
-            boolean sameHistory = session.saveRevision == revision || (!session.isDeferred()
-                    && ContextCompaction.matches(result, ContextCompaction.history(session.messages, session.messages.size())));
-            if (!current.contains(session) || !sameHistory
+            if (!current.contains(session)
                     || (automatic && !preferences.getBoolean(ContextCompaction.AUTO_ENABLED, false))) {
                 finishCommit(saved -> finishCompaction(session, automatic, notice, AppLanguage.text("会话已变化，请重新压缩")), false);
+                return;
+            }
+            if (session.saveRevision != revision) {
+                // A newly sent message can change the revision without changing
+                // the summarized prefix. Release the commit queue during the scan.
+                long version = session.saveRevision;
+                Session snapshot;
+                try {
+                    snapshot = session.snapshotForWrite();
+                } catch (OutOfMemoryError exhausted) {
+                    finishCommit(saved -> finishCompaction(session, automatic, notice, AppLanguage.text("设备可用内存不足")), false);
+                    return;
+                }
+                finishCommit(ignored -> {}, false);
+                new Thread(() -> {
+                    try {
+                        Session loaded = snapshot.readCopy();
+                        var input = ContextCompaction.capture(loaded, loaded.messages.size());
+                        boolean valid = input.prefixEnd(result, () -> false) >= 0;
+                        ui.post(() -> {
+                            if (valid) saveCompaction(session, version, result, automatic, notice);
+                            else finishCompaction(session, automatic, notice, AppLanguage.text("会话已变化，请重新压缩"));
+                        });
+                    } catch (IOException | RuntimeException | OutOfMemoryError unavailable) {
+                        ui.post(() -> finishCompaction(session, automatic, notice, AppLanguage.text("上下文压缩失败，可稍后重试")));
+                    }
+                }, "deepmilk-check-summary").start();
                 return;
             }
             ContextCompaction.Checkpoint previous = session.compaction;
@@ -763,6 +891,7 @@ final class ChatStore {
                 snapshot.pinned = session.pinned;
                 snapshot.notes = session.notes;
                 snapshot.compaction = session.compaction;
+                snapshot.extras = session.extras;
             }
             headers.add(snapshot);
         }
@@ -1004,6 +1133,7 @@ final class ChatStore {
         item.toolCalls = message.optString("toolCalls");
         item.citations = message.optString("citations");
         item.reasoning = message.optString("reasoning");
+        item.usage = ReplyUsage.read(message.optJSONObject("usage"));
         item.thinkingMillis = message.optLong("thinkingMillis");
         item.continuation = message.optString("continuation");
         item.media.addAll(readMedia(message.optJSONArray("media")));
@@ -1061,6 +1191,7 @@ final class ChatStore {
         if (!message.replyError.isEmpty()) row.put("replyError", message.replyError);
         if (!message.toolCalls.isEmpty()) row.put("toolCalls", message.toolCalls);
         if (!message.citations.isEmpty()) row.put("citations", message.citations);
+        if (message.usage != null) row.put("usage",message.usage.json());
         if (!message.reasoning.isEmpty()) row.put("reasoning", message.reasoning).put("thinkingMillis", message.thinkingMillis);
         if (!message.continuation.isEmpty()) row.put("continuation", message.continuation);
         if (!message.media.isEmpty()) row.put("media", writeMedia(message.media));
@@ -1093,38 +1224,53 @@ final class ChatStore {
         writer.endObject();
     }
 
+    interface Step { void run() throws IOException, JSONException; }
+
+    // The explicit work stack keeps even long chains of inactive branches off the Java stack.
     private static void writeLine(JsonWriter writer, List<Message> line) throws IOException, JSONException {
-        writer.beginArray();
-        for (Message message : line) {
-            writer.beginObject();
-            HistoryJson.fields(writer, writeMessageFields(message));
-            if (!message.replyBranches.isEmpty()) {
-                writer.name("replyBranches").beginArray();
-                for (int i = 0; i < message.versions.size(); i++) {
-                    var tail = message.replyBranches.get(i);
-                    if (tail == null) writer.nullValue(); else writeLine(writer, tail);
-                }
-                writer.endArray();
-            }
-            if (!message.branches.isEmpty()) {
-                writer.name("branches").beginArray();
-                for (UserBranch branch : message.branches) {
-                    if (branch == null) {
-                        writer.nullValue();
-                        continue;
+        var work = new ArrayDeque<Step>();
+        class Write implements Step {
+            final java.util.Iterator<Message> messages;
+            Write(List<Message> source) { messages=source.iterator(); }
+            void begin() throws IOException { writer.beginArray(); work.push(this); }
+            public void run() throws IOException, JSONException {
+                if (!messages.hasNext()) { writer.endArray(); return; }
+                Message message=messages.next();
+                writer.beginObject();
+                HistoryJson.fields(writer,writeMessageFields(message));
+                work.push(this);
+                work.push(writer::endObject);
+                if (!message.branches.isEmpty()) {
+                    work.push(writer::endArray);
+                    for (int i=message.branches.size()-1;i>=0;i--) {
+                        UserBranch branch=message.branches.get(i);
+                        work.push(() -> {
+                            if (branch==null) { writer.nullValue(); return; }
+                            writer.beginObject();
+                            HistoryJson.fields(writer,new JSONObject().put("text",branch.text())
+                                    .put("createdAt",branch.createdAt()).put("media",writeMedia(branch.media())));
+                            writer.name("following");
+                            work.push(writer::endObject);
+                            new Write(branch.following()).begin();
+                        });
                     }
-                    writer.beginObject();
-                    HistoryJson.fields(writer, new JSONObject().put("text", branch.text()).put("createdAt", branch.createdAt())
-                            .put("media", writeMedia(branch.media())));
-                    writer.name("following");
-                    writeLine(writer, branch.following());
-                    writer.endObject();
+                    work.push(() -> writer.name("branches").beginArray());
                 }
-                writer.endArray();
+                if (!message.replyBranches.isEmpty()) {
+                    work.push(writer::endArray);
+                    for (int i=message.versions.size()-1;i>=0;i--) {
+                        List<Message> tail=message.replyBranches.get(i);
+                        work.push(() -> {
+                            if (tail==null) writer.nullValue();
+                            else new Write(tail).begin();
+                        });
+                    }
+                    work.push(() -> writer.name("replyBranches").beginArray());
+                }
             }
-            writer.endObject();
         }
-        writer.endArray();
+        new Write(line).begin();
+        while (!work.isEmpty()) work.pop().run();
     }
 
     static Session readRecord(JsonReader reader) throws IOException, JSONException {
@@ -1143,67 +1289,88 @@ final class ChatStore {
         return session;
     }
 
-    private static List<Message> readLine(JsonReader reader, int depth) throws IOException, JSONException {
-        if (depth > 128) throw new JSONException("Chat history branches nested too deeply");
-        List<Message> line = new ArrayList<>();
-        reader.beginArray();
-        while (reader.hasNext()) {
-            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-            JSONObject fields = new JSONObject();
-            List<List<Message>> tails = new ArrayList<>();
-            List<JSONObject> branchFields = new ArrayList<>();
-            List<List<Message>> followups = new ArrayList<>();
-            reader.beginObject();
-            while (reader.hasNext()) {
-                String field = reader.nextName();
-                switch (field) {
-                    case "replyBranches" -> {
+    static List<Message> readLine(JsonReader reader, int ignored) throws IOException, JSONException {
+        var work = new ArrayDeque<Step>();
+        class Read {
+            final List<Message> line = new ArrayList<>();
+            JSONObject fields;
+            List<List<Message>> tails;
+            List<JSONObject> branchFields;
+            List<List<Message>> followups;
+            List<Message> start() throws IOException {
+                reader.beginArray();
+                work.push(this::next);
+                return line;
+            }
+            void next() throws IOException {
+                if (!reader.hasNext()) { reader.endArray(); return; }
+                fields = new JSONObject();
+                tails = new ArrayList<>();
+                branchFields = new ArrayList<>();
+                followups = new ArrayList<>();
+                reader.beginObject();
+                work.push(this::fields);
+            }
+            void fields() throws IOException, JSONException {
+                while (reader.hasNext()) {
+                    String key=reader.nextName();
+                    if ("replyBranches".equals(key) || "branches".equals(key)) {
                         reader.beginArray();
-                        while (reader.hasNext()) {
-                            if (consumeNull(reader)) tails.add(null);
-                            else tails.add(readLine(reader, depth + 1));
-                        }
-                        reader.endArray();
+                        work.push(this::fields);
+                        if ("branches".equals(key)) work.push(this::branches);
+                        else work.push(this::replies);
+                        return;
                     }
-                    case "branches" -> {
-                        reader.beginArray();
-                        while (reader.hasNext()) {
-                            JSONObject branch = null;
-                            List<Message> following = null;
-                            if (!consumeNull(reader)) {
-                                branch = new JSONObject();
-                                reader.beginObject();
-                                while (reader.hasNext()) {
-                                    String key = reader.nextName();
-                                    if (key.equals("following")) following = readLine(reader, depth + 1);
-                                    else branch.put(key, HistoryJson.read(reader, 0));
-                                }
-                                reader.endObject();
-                            }
-                            branchFields.add(branch);
-                            followups.add(following);
-                        }
-                        reader.endArray();
-                    }
-                    default -> fields.put(field, HistoryJson.read(reader, 0));
+                    fields.put(key,HistoryJson.read(reader,0));
                 }
+                reader.endObject();
+                Message item = messageFields(fields);
+                for (int i = 0; i < Math.min(item.versions.size(), tails.size()); i++) {
+                    if (i != item.versionIndex && tails.get(i) != null) item.replyBranches.put(i, tails.get(i));
+                }
+                for (int i = 0; i < branchFields.size(); i++) {
+                    JSONObject branch = branchFields.get(i);
+                    item.branches.add(branch == null ? null : new UserBranch(branch.getString("text"), branch.optLong("createdAt"),
+                            branch.has("media") ? readMedia(branch.optJSONArray("media")) : new ArrayList<>(item.media),
+                            followups.get(i) == null ? Collections.emptyList() : followups.get(i)));
+                }
+                setActiveBranch(item, fields.optInt("branchIndex", -1));
+                line.add(item);
+                work.push(this::next);
             }
-            reader.endObject();
-            Message item = messageFields(fields);
-            for (int i = 0; i < Math.min(item.versions.size(), tails.size()); i++) {
-                if (i != item.versionIndex && tails.get(i) != null) item.replyBranches.put(i, tails.get(i));
+            void replies() throws IOException {
+                if (!reader.hasNext()) { reader.endArray(); return; }
+                work.push(this::replies);
+                tails.add(consumeNull(reader) ? null : new Read().start());
             }
-            for (int i = 0; i < branchFields.size(); i++) {
-                JSONObject branch = branchFields.get(i);
-                item.branches.add(branch == null ? null : new UserBranch(branch.getString("text"), branch.optLong("createdAt"),
-                        branch.has("media") ? readMedia(branch.optJSONArray("media")) : new ArrayList<>(item.media),
-                        followups.get(i) == null ? Collections.emptyList() : followups.get(i)));
+            void branches() throws IOException {
+                if (!reader.hasNext()) { reader.endArray(); return; }
+                work.push(this::branches);
+                boolean empty=consumeNull(reader);
+                branchFields.add(empty ? null : new JSONObject());
+                followups.add(null);
+                if (!empty) { reader.beginObject(); work.push(this::branch); }
             }
-            setActiveBranch(item, fields.optInt("branchIndex", -1));
-            line.add(item);
+            void branch() throws IOException, JSONException {
+                int i=branchFields.size()-1;
+                while (reader.hasNext()) {
+                    String key=reader.nextName();
+                    if ("following".equals(key)) {
+                        work.push(this::branch);
+                        followups.set(i,new Read().start());
+                        return;
+                    }
+                    branchFields.get(i).put(key,HistoryJson.read(reader,0));
+                }
+                reader.endObject();
+            }
         }
-        reader.endArray();
-        return line;
+        List<Message> root=new Read().start();
+        while (!work.isEmpty()) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            work.pop().run();
+        }
+        return root;
     }
 
     private static boolean consumeNull(JsonReader reader) throws IOException {
@@ -1230,15 +1397,17 @@ final class ChatStore {
     }
 
     private static void visitSessionMedia(Session session, Consumer<List<Media>> visit) {
-        List<Message> remaining = new ArrayList<>(session.messages);
-        while (!remaining.isEmpty()) {
-            Message message = remaining.remove(remaining.size() - 1);
+        var lines = new ArrayDeque<java.util.Iterator<Message>>();
+        lines.push(session.messages.iterator());
+        while (!lines.isEmpty()) {
+            if (!lines.peek().hasNext()) { lines.pop(); continue; }
+            Message message = lines.peek().next();
             visit.accept(message.media);
-            for (List<Message> branch : message.replyBranches.values()) remaining.addAll(branch);
+            for (var branch : message.replyBranches.values()) lines.push(branch.iterator());
             for (UserBranch branch : message.branches) {
                 if (branch == null) continue;
                 visit.accept(branch.media());
-                remaining.addAll(branch.following());
+                lines.push(branch.following().iterator());
             }
         }
     }

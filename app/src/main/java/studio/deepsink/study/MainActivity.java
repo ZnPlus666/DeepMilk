@@ -90,7 +90,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
     private static final int HISTORY_FOOTER_FADE_DP = 17;
     private static final int HISTORY_SEARCH_DELAY_MS = 150;
     private enum HistoryImportMode { MERGE, REPLACE }
-    private record DialogAction(String title, int fill, Runnable run) {}
+    private record DialogAction(String title, int textColor, Runnable run) {}
 
     private ChatStore store;
     private ProfileStore profileStore;
@@ -165,7 +165,6 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         root = new FrameLayout(this);
         root.setBackgroundColor(skin.page);
         chat = new ChatPage(this, store, profileStore, state == null ? null : state.getString("session"), this);
-        if (getLastNonConfigurationInstance() instanceof ChatPage.ComposerDraft draft) chat.restoreDraft(draft);
         if (state != null) {
             pendingCameraOutput = state.getParcelable("pendingCameraOutput");
             cameraPhotoToRead = state.getParcelable("cameraPhotoToRead");
@@ -357,7 +356,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         }
         if (request == IMPORT_HISTORY || request == EXPORT_HISTORY) {
             if (result == RESULT_OK && data != null && data.getData() != null) {
-                if (request == IMPORT_HISTORY) confirmHistoryImport(data.getData());
+                if (request == IMPORT_HISTORY) confirmHistoryImport(data.getData(),null);
                 else exportHistory(data.getData());
             }
             return;
@@ -382,7 +381,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
                 if (Thread.currentThread().isInterrupted()) return;
                 AttachmentPanel.Item loaded = readAttachment(item.uri, request == SELECT_PHOTOS);
                 runOnUiThread(() -> {
-                    if (!isDestroyed()) chat.finishAttachment(item, loaded);
+                    chat.finishAttachment(item, loaded);
                 });
             }
         });
@@ -656,13 +655,14 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
     @Override protected void onPause() {
         if (chat != null) chat.pauseVoiceInput();
         if (userLocation != null) userLocation.cancel();
+        if (store != null) store.replies.checkpoint();
         super.onPause();
     }
 
     @Override protected void onResume() {
         super.onResume();
         chat.syncComposerModes();
-        if (userLocation != null) userLocation.refresh(false);
+        if (userLocation != null && store.preferences.getBoolean(ProfileStore.SEND_REMINDER, true)) userLocation.refresh(false);
         refreshRecentPhotos();
         if (settings != null) refreshBalance();
     }
@@ -680,10 +680,13 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         }
         if (root != null) root.removeCallbacks(refreshUiFont);
         if (historyTransferJob != null) historyTransferJob.cancel(true);
-        if (activeHistoryTransfer != null) activeHistoryTransfer.dialog.dismiss();
+        if (activeHistoryTransfer != null) {
+            activeHistoryTransfer.fetch.cancel();
+            activeHistoryTransfer.dialog.dismiss();
+        }
         cancelHistorySearch();
         historySearchWorker.shutdownNow();
-        attachmentReader.shutdownNow();
+        attachmentReader.shutdown();
         recentPhotoLoader.close();
         if (userLocation != null) userLocation.close();
         if (gitHubUpdates != null) gitHubUpdates.close();
@@ -936,7 +939,9 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
     private void findHistoryResults(HistorySearch search, int generation, List<SearchInput> inputs) {
         historySearchJob = historySearchWorker.submit(() -> {
             Calendar now = Calendar.getInstance();
+            List<HistoryListAdapter.Row> visible = new ArrayList<>(); // main thread only
             List<HistoryListAdapter.Row> rows = new ArrayList<>();
+            long nextDelivery = 0;
             for (SearchInput item : inputs) {
                 if (Thread.currentThread().isInterrupted()) return;
                 ChatStore.Session loaded = null;
@@ -947,23 +952,44 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
                 } catch (IOException unavailable) {
                     android.util.Log.w("DeepMilkHistory", "Could not search conversation", unavailable);
                 }
-                HistorySearch.Result result = search.find(loaded, item.title(), item.updatedAt());
+                HistorySearch.Result result;
+                try {
+                    result = search.find(loaded, item.title(), item.updatedAt());
+                } catch (IllegalStateException badPage) {
+                    if (Thread.currentThread().isInterrupted()) return;
+                    android.util.Log.w("DeepMilkHistory", "Unreadable history page", badPage);
+                    result = search.find(null, item.title(), item.updatedAt());
+                }
                 if (result == null) continue;
                 if (!result.title().matches().isEmpty()) {
                     rows.add(new HistoryListAdapter.SearchResult(item.session(), null, item.title(),
                             HistorySearch.timeLabel(item.updatedAt(), now), result.title(), null));
                 }
                 for (HistorySearch.MessageMatch hit : result.messages()) {
+                    if (Thread.currentThread().isInterrupted()) return;
                     rows.add(new HistoryListAdapter.SearchResult(item.session(), hit.target(), item.title(),
                             HistorySearch.timeLabel(hit.timestamp(), now), null, hit.preview()));
                 }
+                long time = android.os.SystemClock.uptimeMillis();
+                if (time >= nextDelivery) {
+                    publishSearch(generation, visible, rows, false);
+                    rows = new ArrayList<>();
+                    nextDelivery = time + 150;
+                }
             }
-            if (Thread.currentThread().isInterrupted()) return;
-            runOnUiThread(() -> {
-                if (isDestroyed() || generation != historySearchGeneration) return;
-                historySearchJob = null;
-                showHistoryRows(rows, true);
-            });
+            if (!Thread.currentThread().isInterrupted()) publishSearch(generation, visible, rows, true);
+        });
+    }
+
+    private void publishSearch(int generation, List<HistoryListAdapter.Row> visible,
+                               List<HistoryListAdapter.Row> batch, boolean done) {
+        runOnUiThread(() -> {
+            if (isDestroyed() || generation != historySearchGeneration) return;
+            if (done) historySearchJob = null;
+            boolean first = visible.isEmpty();
+            visible.addAll(batch);
+            if (first) showHistoryRows(visible, true);
+            else if (!batch.isEmpty()) historyAdapter.notifyDataSetChanged();
         });
     }
 
@@ -1123,10 +1149,12 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         if (items.isEmpty()) return;
         String title = batch ? AppLanguage.text("删除选择的 ") + items.size() + AppLanguage.text(" 个对话？") : AppLanguage.text("删除后，该对话将不可恢复");
         showRemovalDialog(title, batch ? AppLanguage.text("删除后，对话将不可恢复。") : null, batch ? AppLanguage.text("删除") : AppLanguage.text("删除该对话"), () -> {
+            chat.stopSessions(items);
             if (items.stream().anyMatch(item -> item.id.equals(chat.sessionId()))) {
                 chat.openSession(store.createSession());
             }
             store.removeSessions(items, saved -> {
+                if (saved) items.forEach(item -> store.drafts.remove(item.id));
                 if (saved) java.util.concurrent.CompletableFuture.runAsync(
                         () -> items.forEach(store::discardSessionMedia));
                 if (isDestroyed()) return;
@@ -1190,50 +1218,25 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
 
     private void showRoundedDialog(String title, String message, DialogAction... choices) {
         Dialog dialog = new Dialog(this);
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(this, 18), dp(this, 20), dp(this, 18), dp(this, 11));
-        panel.setBackground(round(this, skin.card, 17, skin.border));
-        TextView heading = text(this, title, 16, skin.ink, false);
-        heading.setGravity(Gravity.CENTER);
-        panel.addView(heading, linear(this, MATCH, WRAP));
+        LinearLayout panel = SettingsPage.dialogCard(this, title);
         if (message != null) {
             TextView warning = text(this, message, 14, skin.hint, false);
             warning.setGravity(Gravity.CENTER);
-            var description = linear(this, MATCH, WRAP);
-            description.topMargin = dp(this, 12);
-            panel.addView(warning, description);
+            warning.setPadding(dp(this, 18), 0, dp(this, 18), dp(this, 10));
+            panel.addView(warning, linear(this, MATCH, WRAP));
         }
-        for (int i = 0; i < choices.length; i++) {
-            DialogAction choice = choices[i];
-            TextView confirm = action(this, choice.title(), choice.fill(), () -> {
+        for (DialogAction choice : choices) {
+            TextView confirm = action(this, choice.title(), 0, () -> {
                 dialog.dismiss();
                 choice.run().run();
             });
-            confirm.setTextColor(choice.fill() == skin.accent ? skin.onAccent() : 0xffffffff);
-            confirm.setTextSize(15);
-            confirm.setTypeface(Typeface.DEFAULT);
-            confirm.setBackground(ripple(this, choice.fill(), 24));
-            var confirmLayout = linear(this, MATCH, 43);
-            confirmLayout.topMargin = dp(this, i > 0 ? 9 : message == null ? 15 : 17);
-            panel.addView(confirm, confirmLayout);
+            confirm.setTextColor(choice.textColor());
+            panel.addView(confirm, linear(this, MATCH, 48));
         }
         TextView cancel = action(this, AppLanguage.text("取消"), 0, dialog::dismiss);
         cancel.setTextColor(skin.hint);
-        cancel.setTextSize(14);
-        cancel.setTypeface(Typeface.DEFAULT);
-        cancel.setBackground(ripple(this, 0, 10));
-        var cancelLayout = linear(this, MATCH, 41);
-        cancelLayout.topMargin = dp(this, 6);
-        panel.addView(cancel, cancelLayout);
-        dialog.setContentView(panel);
-        Window window = dialog.getWindow();
-        window.setBackgroundDrawable(new ColorDrawable(0));
-        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-        window.setDimAmount(.58f);
-        dialog.show();
-        window.setLayout(Math.min(dp(this, 302), Math.round(root.getWidth() * .74f)), WRAP);
+        panel.addView(cancel, linear(this, MATCH, 48));
+        SettingsPage.showCardDialog(root, dialog, panel, false);
         cancel.requestFocus();
     }
 
@@ -1454,10 +1457,6 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         recreate();
     }
 
-    @Override public Object onRetainNonConfigurationInstance() {
-        return recreatingForFont ? chat.retainDraft() : null;
-    }
-
     private void showSettings(boolean animate, SettingsPage.Page initial) {
         if (settings != null) return;
         clearHistoryFocus();
@@ -1466,7 +1465,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
                 this::openVoices, this::pickAvatar, this::updateProfile, this::onLocationSettingChanged, chosen -> {
                     store.preferences.edit().putInt("appearance", chosen).apply();
                     recreate();
-                }, this::changePersonalization, () -> pickHistoryArchive(true), () -> pickHistoryArchive(false),
+                }, this::changePersonalization, this::chooseHistorySource, () -> pickHistoryArchive(false),
                 this::openDeepSeekTopUp, this::confirmDeleteAllHistory, this::loadHistorySize,
                 this::confirmClearCache, this::loadCacheSize, this::applyUiFont, () -> gitHubUpdates.check(true), this::showNotice);
         settings.setUpdateAvailable(gitHubUpdates.updateAvailable());
@@ -1522,39 +1521,123 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         }
     }
 
-    private void confirmHistoryImport(Uri source) {
-        showRoundedDialog(AppLanguage.text("导入历史对话"), AppLanguage.text("合并会保留本机对话，跳过相同会话 ID。替换会用备份覆盖本机历史。"),
-                new DialogAction(AppLanguage.text("合并导入"), skin.accent, () -> importHistory(source, HistoryImportMode.MERGE)),
-                new DialogAction(AppLanguage.text("替换本机历史"), 0xffdf504d, () -> importHistory(source, HistoryImportMode.REPLACE)));
+    private void chooseHistorySource() {
+        showRoundedDialog(AppLanguage.text("导入历史对话"), null,
+                new DialogAction(AppLanguage.text("通过下载链接导入"),skin.accentText,() -> enterHistoryLink(false)),
+                new DialogAction(AppLanguage.text("通过分享链接导入"),skin.accentText,() -> enterHistoryLink(true)),
+                new DialogAction(AppLanguage.text("选择本地 ZIP 文件"),skin.accentText,() -> pickHistoryArchive(true)));
     }
 
-    private void importHistory(Uri source, HistoryImportMode mode) {
+    private void enterHistoryLink(boolean share) {
+        Dialog dialog = new Dialog(this);
+        LinearLayout panel = SettingsPage.dialogCard(this, share ? "请输入分享链接" : "请输入下载链接");
+        LinearLayout field = new LinearLayout(this);
+        field.setGravity(Gravity.CENTER_VERTICAL);
+        field.setBackground(round(this,skin.subtle,12,0));
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        input.setSaveEnabled(false);
+        input.setBackground(null);
+        input.setTextSize(14);
+        input.setTextColor(skin.ink);
+        input.setHintTextColor(skin.hint);
+        input.setPaddingRelative(dp(this,12),0,0,0);
+        input.setHint(share ? "https://chat.deepseek.com/share/…" : "https://…myhuaweicloud.com/….zip");
+        field.addView(input, new LinearLayout.LayoutParams(0,MATCH,1));
+        ImageButton paste = glyphButton(this,R.drawable.history_paste,AppLanguage.text("粘贴"),() -> {
+            var clipboard = getSystemService(android.content.ClipboardManager.class);
+            var clip = clipboard == null ? null : clipboard.getPrimaryClip();
+            CharSequence value = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
+            if (value == null || value.length() == 0) input.setError(AppLanguage.text("剪贴板中没有链接"));
+            else {
+                input.setText(value.toString());
+                input.setSelection(input.length());
+            }
+        });
+        paste.setColorFilter(skin.accentText);
+        field.addView(paste,linear(this,44,44));
+        var margins = linear(this, MATCH, 47);
+        margins.leftMargin = margins.rightMargin = dp(this, 18);
+        panel.addView(field,margins);
+        Runnable submit = () -> {
+            var link = HistoryLinks.parse(input.getText().toString());
+            if (link == null) {
+                input.setError(AppLanguage.text("请输入有效的 DeepSeek 下载链接或分享链接"));
+                return;
+            }
+            dialog.dismiss();
+            if (link.download() != null) confirmHistoryImport(null,link);
+            else importHistory(null,HistoryImportMode.MERGE,link);
+        };
+        input.setOnEditorActionListener((view,action,event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_DONE) return false;
+            submit.run();
+            return true;
+        });
+        LinearLayout buttons = new LinearLayout(this);
+        TextView cancel = action(this, AppLanguage.text("取消"), 0, dialog::dismiss);
+        cancel.setTextColor(skin.hint);
+        buttons.addView(cancel,new LinearLayout.LayoutParams(0,MATCH,1));
+        TextView confirm = action(this, AppLanguage.text("导入"), 0, submit);
+        confirm.setTextColor(skin.accentText);
+        buttons.addView(confirm,new LinearLayout.LayoutParams(0,MATCH,1));
+        var actions = linear(this, MATCH, 54);
+        actions.topMargin = dp(this, 9);
+        panel.addView(buttons, actions);
+        input.requestFocus();
+        SettingsPage.showCardDialog(root, dialog, panel, true);
+    }
+
+    private void confirmHistoryImport(Uri source, HistoryLinks.Input link) {
+        showRoundedDialog(AppLanguage.text("导入历史对话"), AppLanguage.text("合并会保留本机对话，跳过相同会话 ID。替换会用备份覆盖本机历史。"),
+                new DialogAction(AppLanguage.text("合并导入"), skin.accentText, () -> importHistory(source, HistoryImportMode.MERGE, link)),
+                new DialogAction(AppLanguage.text("替换本机历史"), 0xffdf504d, () -> importHistory(source, HistoryImportMode.REPLACE, link)));
+    }
+
+    private void importHistory(Uri source, HistoryImportMode mode, HistoryLinks.Input link) {
         if (transferringHistory) return;
         transferringHistory = true;
         Set<String> existing = new java.util.HashSet<>();
-        var loading = new HistoryTransferDialog(AppLanguage.text("导入"), AppLanguage.text("正在读取备份…"));
+        var loading = new HistoryTransferDialog(AppLanguage.text("导入"), AppLanguage.text(
+                link == null ? "正在读取备份…" : link.download() != null ? "正在下载备份…" : "正在读取分享…"));
+        if (link != null) loading.allowCancel();
         activeHistoryTransfer = loading;
         Runnable start = () -> {
-            if (isDestroyed()) return;
+            if (isDestroyed() || loading.fetch.cancelled()) return;
             if (mode == HistoryImportMode.MERGE) {
                 for (ChatStore.Session session : store.sessions()) existing.add(session.id);
             }
-            historyTransferJob = historyTransfer.submit(() -> readHistoryImport(source, mode, existing, loading));
+            historyTransferJob = historyTransfer.submit(() -> readHistoryImport(source, mode, existing, loading, link));
         };
         store.whenHistoryReady(start);
     }
 
-    private void readHistoryImport(Uri source, HistoryImportMode mode, Set<String> existing, HistoryTransferDialog loading) {
+    private void readHistoryImport(Uri source, HistoryImportMode mode, Set<String> existing, HistoryTransferDialog loading, HistoryLinks.Input link) {
         File staged = null;
         try {
+            if (link != null && link.download() == null) {
+                var result = loading.fetch.shares(link.shares(),getCacheDir(),store,existing,
+                        (processed,total,ignored) -> loading.progress(processed,total,
+                                AppLanguage.text("已处理 ") + processed + " / " + total + AppLanguage.text(" 个会话")));
+                runOnUiThread(() -> finishHistoryImport(result,mode,loading));
+                return;
+            }
             staged = File.createTempFile("history-import-", ".zip", getCacheDir());
-            try (var descriptor = getContentResolver().openAssetFileDescriptor(source, "r")) {
+            if (link != null) {
+                loading.fetch.download(link.download(),staged,(copied,total) ->
+                        loading.progress(copied,total,AppLanguage.text("正在下载备份…") + " " + (copied / HistoryBudget.MIB) + " MiB"));
+                if (loading.fetch.cancelled()) return;
+            } else try (var descriptor = getContentResolver().openAssetFileDescriptor(source, "r")) {
                 if (descriptor == null) throw new IOException("Missing history backup");
                 long total = descriptor.getLength();
                 if (total > HistoryArchive.MAX_ARCHIVE_BYTES) throw new HistoryArchive.ArchiveTooLarge();
                 try (InputStream input = descriptor.createInputStream();
                      OutputStream output = new FileOutputStream(staged)) {
-                    HistoryArchive.transfer(input, output, HistoryArchive.MAX_ARCHIVE_BYTES, null, copied ->
+                    if (total >= 0) HistoryBudget.require(getCacheDir(), total);
+                    HistoryArchive.transfer(input, HistoryBudget.guard(getCacheDir(),output), HistoryArchive.MAX_ARCHIVE_BYTES, null, copied ->
                             loading.progress(copied, total, AppLanguage.text("读取备份 · ") + (copied / (1024 * 1024)) + " MiB"));
                 }
             }
@@ -1564,10 +1647,9 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
             runOnUiThread(() -> finishHistoryImport(result, mode, loading));
         } catch (HistoryArchive.UnsupportedVersion unsupported) {
             runOnUiThread(() -> loading.complete(0, -1, 0, AppLanguage.text("备份版本不受支持，目前支持 v3 历史对话 ZIP")));
-        } catch (HistoryArchive.ArchiveTooLarge size) {
-            runOnUiThread(() -> loading.complete(0, -1, 0, AppLanguage.text("备份超过容量或条目数限制")));
-        } catch (IOException | JSONException | RuntimeException failure) {
-            runOnUiThread(() -> loading.complete(0, -1, 0, AppLanguage.text("备份无法读取或校验，请检查文件和可用存储空间")));
+        } catch (IOException | JSONException | RuntimeException | OutOfMemoryError failure) {
+            String reason = HistoryFetch.reason(failure);
+            runOnUiThread(() -> loading.complete(0, -1, 0, reason));
         } finally {
             if (staged != null) staged.delete();
         }
@@ -1575,21 +1657,23 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
 
     private void finishHistoryImport(HistoryArchive.ImportResult result, HistoryImportMode mode,
                                      HistoryTransferDialog loading) {
-        if (isDestroyed()) {
+        if (isDestroyed() || loading.fetch.cancelled()) {
             cleanImport(result, Collections.emptySet());
             return;
         }
+        loading.dialog.setCancelable(false);
+        loading.cancelButton.setVisibility(View.GONE);
         loading.render(0, -1, AppLanguage.text("正在保存导入结果…"));
-        String details = result.tooLarge() > 0
-                ? AppLanguage.text("其中 ") + result.tooLarge() + AppLanguage.text(" 个会话或附件超出大小限制") : null;
-        if (result.memoryLimited() > 0) {
-            String memory = result.memoryLimited() + AppLanguage.text(" 个会话因设备内存不足无法导入");
-            details = details == null ? memory : details + "\n" + memory;
-        }
-        String summary = details;
+        String summary = result.details();
         int failed = result.failed();
         int duplicates = result.duplicates();
         if (mode == HistoryImportMode.REPLACE) {
+            if (result.sessions().isEmpty()) {
+                String message = AppLanguage.text("备份中没有可导入的会话，已保留本机历史。");
+                loading.complete(0, failed, duplicates, summary == null ? message : message + "\n" + summary);
+                cleanImport(result, Collections.emptySet());
+                return;
+            }
             if (failed != 0) {
                 String message = AppLanguage.text("已保留本机历史。可使用合并导入其余 ") + result.sessions().size() + AppLanguage.text(" 个会话。");
                 loading.complete(0, failed, 0, summary == null ? message : message + "\n" + summary);
@@ -1644,44 +1728,48 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         private long lastUpdate;
         private boolean completed;
 
+        final HistoryFetch fetch = new HistoryFetch();
+        final TextView cancelButton = action(MainActivity.this,AppLanguage.text("取消"),0,() -> dialog.cancel());
+
+        void allowCancel() {
+            cancelButton.setVisibility(View.VISIBLE);
+            dialog.setCancelable(true);
+            dialog.setOnCancelListener(d -> {
+                if (completed) return;
+                fetch.cancel();
+                if (activeHistoryTransfer == this && historyTransferJob != null) historyTransferJob.cancel(true);
+            });
+        }
+
         HistoryTransferDialog(String operation, String initialStatus) {
             this.operation = operation;
-            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
             dialog.setCancelable(false);
             dialog.setCanceledOnTouchOutside(false);
-            LinearLayout panel = new LinearLayout(MainActivity.this);
-            panel.setOrientation(LinearLayout.VERTICAL);
-            panel.setPadding(dp(MainActivity.this, 18), dp(MainActivity.this, 20),
-                    dp(MainActivity.this, 18), dp(MainActivity.this, 16));
-            panel.setBackground(round(MainActivity.this, skin.card, 17, skin.border));
-
-            heading = text(MainActivity.this, operation + AppLanguage.text("中，请勿关闭应用"), 16, skin.ink, false);
-            heading.setGravity(Gravity.CENTER);
-            panel.addView(heading, linear(MainActivity.this, MATCH, WRAP));
-
+            heading = text(MainActivity.this, operation + AppLanguage.text("中，请勿关闭应用"), 16, skin.ink, true);
+            LinearLayout panel = SettingsPage.dialogCard(MainActivity.this, heading);
             bar = new ProgressBar(MainActivity.this, null, android.R.attr.progressBarStyleHorizontal);
             bar.setMax(1000);
             bar.setIndeterminateTintList(ColorStateList.valueOf(skin.accent));
             bar.setProgressTintList(ColorStateList.valueOf(skin.accent));
             bar.setProgressBackgroundTintList(ColorStateList.valueOf(skin.border));
             var barLayout = linear(MainActivity.this, MATCH, 9);
-            barLayout.topMargin = dp(MainActivity.this, 17);
+            barLayout.leftMargin = barLayout.rightMargin = dp(MainActivity.this, 18);
             panel.addView(bar, barLayout);
 
             status = text(MainActivity.this, "", 14, skin.hint, false);
             status.setGravity(Gravity.CENTER);
             var statusLayout = linear(MainActivity.this, MATCH, WRAP);
-            statusLayout.topMargin = dp(MainActivity.this, 10);
+            statusLayout.leftMargin = statusLayout.rightMargin = dp(MainActivity.this, 18);
+            statusLayout.bottomMargin = dp(MainActivity.this, 16);
             panel.addView(status, statusLayout);
 
-            confirm = action(MainActivity.this, AppLanguage.text("确定"), skin.accent, dialog::dismiss);
-            confirm.setTextColor(skin.onAccent());
-            confirm.setTextSize(15);
-            confirm.setBackground(ripple(MainActivity.this, skin.accent, 24));
-            var confirmLayout = linear(MainActivity.this, MATCH, 43);
-            confirmLayout.topMargin = dp(MainActivity.this, 16);
-            panel.addView(confirm, confirmLayout);
+            confirm = action(MainActivity.this, AppLanguage.text("确定"), 0, dialog::dismiss);
+            confirm.setTextColor(skin.accentText);
+            panel.addView(confirm, linear(MainActivity.this, MATCH, 54));
             confirm.setVisibility(View.GONE);
+            cancelButton.setVisibility(View.GONE);
+            cancelButton.setTextColor(skin.hint);
+            panel.addView(cancelButton, linear(MainActivity.this, MATCH, 54));
 
             dialog.setOnDismissListener(ignored -> {
                 if (activeHistoryTransfer == this) {
@@ -1690,14 +1778,8 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
                     transferringHistory = false;
                 }
             });
-            dialog.setContentView(panel);
-            Window window = dialog.getWindow();
-            window.setBackgroundDrawable(new ColorDrawable(0));
-            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            window.setDimAmount(.58f);
             render(0, -1, initialStatus);
-            dialog.show();
-            window.setLayout(Math.min(dp(MainActivity.this, 302), Math.round(root.getWidth() * .78f)), WRAP);
+            SettingsPage.showCardDialog(root, dialog, panel, false);
         }
 
         void progress(long current, long total, String message) {
@@ -1723,8 +1805,13 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         void finish(boolean success, String message) {
             if (isDestroyed() || isFinishing()) return;
             completed = true;
+            cancelButton.setVisibility(View.GONE);
             heading.setText(operation + (success ? AppLanguage.text("完成") : AppLanguage.text("失败")));
             bar.setVisibility(View.GONE);
+            var layout = (LinearLayout.LayoutParams) status.getLayoutParams();
+            layout.topMargin = 0;
+            layout.bottomMargin = dp(MainActivity.this, 9);
+            status.setLayoutParams(layout);
             status.setText(message);
             confirm.setVisibility(View.VISIBLE);
             confirm.requestFocus();
@@ -1734,9 +1821,11 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
     private void replaceLocalHistory(List<ChatStore.Session> replacement, java.util.Map<String, String> records,
                                      Consumer<Boolean> complete) {
         ChatStore.Session active = store.find(chat.sessionId());
+        chat.stopSessions(new ArrayList<>(store.sessions()));
         chat.openSession(store.createSession());
         List<ChatStore.Session> previous = new ArrayList<>(store.sessions());
         store.replaceSessions(replacement, records, saved -> {
+            if (saved) previous.forEach(item -> store.drafts.remove(item.id));
             if (saved) java.util.concurrent.CompletableFuture.runAsync(
                     () -> previous.forEach(store::discardSessionMedia));
             if (!isDestroyed()) {
@@ -1801,7 +1890,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         try {
             staged = File.createTempFile("history-export-", ".zip", getCacheDir());
             try (OutputStream output = new FileOutputStream(staged)) {
-                HistoryArchive.write(output, snapshot, store.images, (processed, total, images) -> {
+                HistoryArchive.write(HistoryBudget.guard(getCacheDir(),output), snapshot, store.images, (processed, total, images) -> {
                     long step = total == 0 ? 100 : processed * 100L / total;
                     long progress = images ? 700 + step * 150 / 100 : step * 700 / 100;
                     String label = images ? AppLanguage.text("已打包 ") + processed + " / " + total + AppLanguage.text(" 张图片")
@@ -1809,6 +1898,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
                     loading.progress(progress, 1000, label);
                 });
             }
+            HistoryBudget.checkZip(staged);
             long bytes = staged.length();
             if (bytes > HistoryArchive.MAX_ARCHIVE_BYTES) throw new HistoryArchive.ArchiveTooLarge();
             loading.progress(850, 1000, AppLanguage.text("正在写入备份文件…"));
@@ -1819,12 +1909,9 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
                         loading.progress(850 + copied * 149 / Math.max(1, bytes), 1000, AppLanguage.text("正在写入备份文件…")));
             }
             runOnUiThread(() -> loading.finish(true, AppLanguage.text("已导出 ") + snapshot.size() + AppLanguage.text(" 个会话")));
-        } catch (HistoryArchive.ArchiveTooLarge tooLarge) {
-            runOnUiThread(() -> loading.finish(false, AppLanguage.text("备份超过容量或条目数限制")));
-        } catch (OutOfMemoryError exhausted) {
-            runOnUiThread(() -> loading.finish(false, AppLanguage.text("设备可用内存不足，无法生成备份")));
-        } catch (IOException | JSONException | RuntimeException failure) {
-            runOnUiThread(() -> loading.finish(false, AppLanguage.text("无法保存备份，请检查可用空间与保存位置")));
+        } catch (IOException | JSONException | RuntimeException | OutOfMemoryError failure) {
+            String reason = HistoryArchive.reason(failure);
+            runOnUiThread(() -> loading.finish(false, reason));
         } finally {
             if (staged != null) staged.delete();
         }

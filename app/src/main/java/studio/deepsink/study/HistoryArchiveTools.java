@@ -21,9 +21,11 @@ final class HistoryArchiveTools {
                         .put("sources", results == null ? new JSONArray() : results));
             }
             case "TOOL_OPEN" -> {
-                String url = field(fragment, "url");
+                JSONObject page = fragment.optJSONObject("result");
+                if (page == null) page = fragment;
+                String url = field(page, "url");
                 JSONObject call = call(id, "open_page", fragment).put("kind", "deep_open");
-                if (ReplySources.isWebUrl(url)) call.put("page", fragment);
+                if (ReplySources.isWebUrl(url)) call.put("page", page);
                 calls.put(call);
             }
             case "TOOL_FIND" -> calls.put(call(id, "find_in_page", fragment).put("kind", "deep_find")
@@ -58,13 +60,28 @@ final class HistoryArchiveTools {
                 });
     }
 
-    static boolean write(String saved, JSONArray fragments) throws JSONException {
+    private static void thought(JSONArray parts, String text, long duration) throws JSONException {
+        if (!text.isEmpty()) parts.put(new JSONObject().put("type","THINK").put("content",text)
+                .put("elapsed_secs",duration > 0 ? duration/1000d : JSONObject.NULL));
+    }
+
+    static boolean write(String saved, JSONArray fragments, String reasoning, long millis) throws JSONException {
         boolean searched = false;
         JSONArray groups = ReplySources.array(saved);
+        int cursor = 0;
+        if (groups.length() == 0 || groups.optJSONObject(0) == null || !groups.optJSONObject(0).optBoolean("archive_display_only")) {
+            thought(fragments,reasoning,millis);
+            cursor = reasoning.length();
+        }
         for (int i = 0; i < groups.length(); i++) {
             JSONObject group = groups.optJSONObject(i);
             JSONArray calls = group == null ? null : group.optJSONArray("calls");
             if (calls == null) continue;
+            String piece = group.optString("reasoning_content","");
+            if (!piece.isEmpty() && reasoning.startsWith(piece,cursor)) {
+                thought(fragments,piece,cursor == 0 ? millis : 0);
+                cursor += piece.length();
+            }
             for (int n = 0; n < calls.length(); n++) {
                 JSONObject call = calls.optJSONObject(n);
                 if (call == null) continue;
@@ -112,6 +129,7 @@ final class HistoryArchiveTools {
                 }
             }
         }
+        if (cursor < reasoning.length()) thought(fragments,reasoning.substring(cursor),cursor == 0 ? millis : 0);
         return searched;
     }
 

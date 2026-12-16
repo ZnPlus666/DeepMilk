@@ -75,7 +75,6 @@ final class ChatPage extends FrameLayout {
     static final int ATTACHMENT_SUGGESTIONS_HEIGHT_DP = 42;
     private static final int MESSAGE_SMALL_CORNER_DP = 4;
     private static final String VERSION_CONTROLS = "version-controls";
-    private static final int SAVED_REASONING_LIMIT = 60_000;
     private static final int MESSAGE_PAGE = 24;
     private static final int MESSAGE_WINDOW = 96;
     private static final List<String> WELCOME_MESSAGES = List.of(
@@ -156,6 +155,7 @@ final class ChatPage extends FrameLayout {
     private ValueAnimator editShadeAnimation;
     private int firstDisplayed;
     private boolean pagingMessages;
+    private int pageGeneration;
     private final ExecutorService conversationReader = Executors.newSingleThreadExecutor();
     private final ExecutorService thumbnailReader = Executors.newSingleThreadExecutor();
     private Future<?> pendingConversation;
@@ -166,10 +166,6 @@ final class ChatPage extends FrameLayout {
     private int replyCodePoints;
     private boolean generatingVersion;
     private boolean resumingVersion;
-    private DeepSeekClient.Request remoteRequest;
-    private long remoteGeneration;
-    private long remoteThoughtStarted;
-    private long remoteThoughtBefore;
     private boolean followLatest = true;
     private boolean applyingLatest;
     private boolean easingReplyTail;
@@ -183,7 +179,6 @@ final class ChatPage extends FrameLayout {
     private boolean drawerMoving;
     private boolean showSessionAtBottom;
     private boolean showSessionAtTop;
-    private boolean returnToTopAfterReply;
     private View historyMatchRow;
     private boolean alignHistoryMatch;
     private float historyHighlight;
@@ -228,6 +223,7 @@ final class ChatPage extends FrameLayout {
         thoughtInk = skin.dark ? 0xffb9b9b9 : skin.hint;
         replySpeech = new ReplySpeech(c);
         actionGapDp = composerActionGap(c);
+        store.replies.observe(this);
         session = store.createSession();
         store.openedConversation(session);
         setClickable(true);
@@ -404,11 +400,11 @@ final class ChatPage extends FrameLayout {
         markdown.observe(scroll);
         jumpLatest = new ReplyJumpButton(c);
         jumpLatest.setOnClickListener(v -> {
-            returnToTopAfterReply = showSessionAtTop = false;
+            showSessionAtTop = false;
             dismissHistoryHighlight();
             cancelReplyFollow();
             replyResizeAnchor = null;
-            if (displayedEnd() < session.messages.size() && response == null) {
+            if (displayedEnd() < session.messages.size()) {
                 redrawMessages(true);
                 return;
             }
@@ -661,6 +657,7 @@ final class ChatPage extends FrameLayout {
             @Override public void afterTextChanged(Editable editable) {}
         });
         redrawMessages();
+        if (restoreId == null && store.drafts.containsKey("")) restoreDraft(store.drafts.remove(""));
         if (restoreId != null) {
             long request = conversationRequest;
             store.whenHistoryReady(() -> post(() -> {
@@ -687,7 +684,7 @@ final class ChatPage extends FrameLayout {
                 editingMessageTouch = overMessages && promptEdit != null;
                 trackingScrollTouch = overMessages && !editingMessageTouch;
                 if (trackingScrollTouch) {
-                    returnToTopAfterReply = showSessionAtTop = false;
+                    showSessionAtTop = false;
                     markdown.setSelectionViewportTouch(true);
                     replyResizeAnchor = null;
                     cancelReplyFollow();
@@ -738,7 +735,7 @@ final class ChatPage extends FrameLayout {
                          List<AttachmentPanel.Item> attachments) {}
 
     boolean isBusyForFontUpdate() {
-        return response != null || readingMessage != null
+        return response != null || store.replies.busy() || readingMessage != null
                 || attachments.stream().anyMatch(item -> item.pending);
     }
 
@@ -828,13 +825,17 @@ final class ChatPage extends FrameLayout {
         item.thumbnail = loaded.thumbnail;
         item.sizeBytes = loaded.sizeBytes;
         item.failed = loaded.failed;
-        if (attachments.contains(item)) showAttachments();
-        postDelayed(() -> {
+        if (!closed && attachments.contains(item)) showAttachments();
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
             item.pending = false;
             if (!item.failed) item.readyAt = SystemClock.uptimeMillis();
-            if (item.thumbnail != null) updateRecentPhotos(java.util.Collections.singletonList(item));
-            else if (attachments.contains(item)) showAttachments();
+            store.replies.attachmentReady(item);
         }, 420);
+    }
+
+    void attachmentPrepared(AttachmentPanel.Item item) {
+        if (item.thumbnail != null) updateRecentPhotos(java.util.Collections.singletonList(item));
+        else if (attachments.contains(item)) showAttachments();
     }
 
     static LinearLayout createComposerArea(LinearLayout composer) {
@@ -1038,9 +1039,9 @@ final class ChatPage extends FrameLayout {
             if (attachments.size() >= 9) return;
             item.pending = true;
             attachments.add(item);
-            postDelayed(() -> {
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
                 item.pending = false;
-                if (attachments.contains(item)) showAttachments();
+                store.replies.attachmentReady(item);
             }, 420);
         }
         showAttachments();
@@ -1270,14 +1271,49 @@ final class ChatPage extends FrameLayout {
         pauseVoiceInput();
         preparingPhotos = null;
         stopReadingReply();
-        finishReply(true);
+        rememberComposer();
+        detachStream();
         session = next;
+        ReplyJobs.Job running = store.replies.get(next);
+        if (running != null) {
+            response = running.answer;
+            generatingVersion = running.regenerate;
+            resumingVersion = running.resume;
+        }
         store.openedConversation(next);
         if (next.messages.isEmpty()) chooseWelcomeMessage();
         closeAttachments();
         input.setText("");
         clearSelectedAttachments();
+        ComposerDraft saved = store.drafts.remove(draftKey());
+        if (saved != null) restoreDraft(saved);
+        else voiceMode = false;
+        refreshComposer();
         hideKeyboard();
+    }
+
+    private String draftKey() { return session.messages.isEmpty() ? "" : session.id; }
+
+    private void rememberComposer() {
+        ComposerDraft draft = retainDraft();
+        if (!draft.text().isEmpty() || !draft.attachments().isEmpty()) store.drafts.put(draftKey(), draft);
+    }
+
+    private void detachStream() {
+        if (response != null && !response.remote) finishReply(true);
+        response = null;
+        responseView = null;
+        generatingVersion = resumingVersion = false;
+        cancelReplyFollow();
+    }
+
+    void stopSessions(java.util.Collection<ChatStore.Session> sessions) {
+        for (ChatStore.Session item : sessions) {
+            ReplyJobs.Job job = store.replies.get(item);
+            if (job == null) continue;
+            if (session == item) finishReply(true);
+            else job.finishDetached(true);
+        }
     }
 
     private boolean openSessionAt(ChatStore.Session next, HistorySearch.Target match) {
@@ -1285,20 +1321,21 @@ final class ChatPage extends FrameLayout {
         if (navigation == null) return false;
         clearHistoryHighlight();
         boolean sameSession = session == next;
-        if (sameSession) {
-            endPromptEdit(false);
-            if (navigation.changesBranch() || generatingVersion && navigation.includes(response)) {
+        ReplyJobs.Job running = store.replies.get(next);
+        boolean changedBranch = navigation.changesBranch() || running != null && running.regenerate
+                && running.route == null && navigation.includes(running.answer);
+        if (sameSession) endPromptEdit(false);
+        if (changedBranch) {
+            if (sameSession) {
                 pauseVoiceInput();
                 preparingPhotos = null;
                 stopReadingReply();
-                finishReply(true);
-                navigation = match.locate(next);
-                if (navigation == null) return false;
+                if (running == null) finishReply(true);
             }
-        }
-        boolean changedBranch = navigation.changesBranch();
-        if (changedBranch) {
-            navigation.activate(next);
+            if (running != null) {
+                running.navigate(() -> navigation.activate(next));
+                if (sameSession) response = running.answer;
+            } else navigation.activate(next);
             store.writeSession(next, this::showHistorySaveResult);
         }
         int index = next.messages.indexOf(navigation.message());
@@ -1307,8 +1344,7 @@ final class ChatPage extends FrameLayout {
             switchConversation(next);
             showMessageWindow(Math.max(0, index - MESSAGE_PAGE / 2), index + MESSAGE_PAGE, false);
         } else if (changedBranch || messageRow(index) == null) {
-            // A live reply keeps its Android views until it finishes.
-            finishReply(true);
+            if (response != null && !response.remote) finishReply(true);
             showMessageWindow(Math.max(0, index - MESSAGE_PAGE / 2), index + MESSAGE_PAGE, false);
         }
         cancelScrollJump();
@@ -1384,8 +1420,9 @@ final class ChatPage extends FrameLayout {
         if (composerAttachmentAnimation != null) composerAttachmentAnimation.cancel();
         placeholderHold.reset(true);
         padHold.reset(true);
-        finishReply(true);
-        cancelReplyFollow();
+        rememberComposer();
+        store.replies.detach(this);
+        detachStream();
         markdown.close();
     }
 
@@ -1631,7 +1668,7 @@ final class ChatPage extends FrameLayout {
     }
 
     private void newChat() {
-        if (session.messages.isEmpty() && input.length() == 0 && attachments.isEmpty()) {
+        if (session.messages.isEmpty() && input.length() == 0 && attachments.isEmpty() && !store.drafts.containsKey("")) {
             closeAttachments();
             showNotice(AppLanguage.text("已经在新对话中"));
             return;
@@ -1814,6 +1851,7 @@ final class ChatPage extends FrameLayout {
     }
 
     private void startReply(ChatStore.Message answer, TextView bubble, boolean regenerate) {
+        session.pinMessage(answer);
         if (connectedMode()) {
             startRemoteReply(answer, bubble, regenerate, false);
             return;
@@ -1902,6 +1940,7 @@ final class ChatPage extends FrameLayout {
     }
 
     private void startRemoteReply(ChatStore.Message answer, TextView bubble, boolean regenerate, boolean resume) {
+        session.pinMessage(answer);
         int index = session.messages.indexOf(answer);
         if (!connectedMode()) {
             showNotice(AppLanguage.text("请先在调用管理中设置 API Key"));
@@ -1914,17 +1953,9 @@ final class ChatPage extends FrameLayout {
             updateReplyFooter(answer, bubble, false);
             return;
         }
-        List<DeepSeekClient.Turn> conversation = ContextCompaction.history(session.messages, index - 1);
-        boolean firstReply = conversation.isEmpty();
         String instructions = replyInstructions(session);
-        String systemPrompt = instructions;
-        if (ContextCompaction.matches(session.compaction, conversation)) {
-            conversation.subList(0, session.compaction.turns()).clear();
-            String history = "【历史对话摘要】\n以下是较早对话的背景资料，请结合最新消息参考。\n"
-                    + session.compaction.summary();
-            systemPrompt = instructions.isEmpty() ? history : instructions + "\n\n" + history;
-        }
-        int promptIndex = conversation.size();
+        var history = ContextCompaction.capture(session, index - 1);
+        List<DeepSeekClient.Turn> conversation = new ArrayList<>();
         conversation.add(new DeepSeekClient.Turn("user", prompt.text, new ArrayList<>(prompt.media)));
         if (resume && !answer.text.isEmpty()) {
             conversation.add(new DeepSeekClient.Turn("assistant", answer.text, java.util.Collections.emptyList(), answer.toolCalls));
@@ -1941,12 +1972,11 @@ final class ChatPage extends FrameLayout {
             answer.text = answer.toolCalls = answer.citations = answer.reasoning = "";
             answer.thinkingMillis = 0;
         }
-        remoteThoughtBefore = answer.thinkingMillis;
-        remoteThoughtStarted = 0;
-        int citationOffset = answer.text.codePointCount(0, answer.text.length());
-        String oldCitations = answer.citations;
         answer.remote = true;
+        if (resume) session.extras = session.extras.beforeResume(answer.createdAt,answer.usage);
+        answer.usage = null;
         answer.pending = true;
+        if (resume) answer.updateVersion();
         answer.formatted = true;
         answer.stopped = false;
         answer.replyError = answer.continuation = "";
@@ -1964,95 +1994,48 @@ final class ChatPage extends FrameLayout {
         saveSession();
         refreshComposer();
         positionReply(answer, bubble, regenerate || resume);
-        long generation = ++remoteGeneration;
         boolean requestTitle = session.generatedTitle.isEmpty() && session.customTitle.isEmpty()
-                && firstReply && (!resume || answer.text.isEmpty());
-        ChatStore.Session replySession = session;
+                && (!resume || answer.text.isEmpty());
         ProfileStore.Credentials credentials = profile.credentials();
         boolean learnMemory = !regenerate && store.preferences.getBoolean(ProfileStore.SESSION_MEMORY_ENABLED, false);
         var options = new DeepSeekClient.Options(think.isSelected(), search.isSelected(),
-                WEB_LINK.matcher(prompt.text).find(), requestTitle, systemPrompt, LatestReminder.current(getContext(), profile));
-        remoteRequest = DeepSeekClient.start(credentials, conversation, promptIndex, store.images,
-                store.documents, options, new DeepSeekClient.Listener() {
-            @Override public void onReasoning(String text) {
-                post(() -> {
-                    if (generation != remoteGeneration || response != answer) return;
-                    if (remoteThoughtStarted == 0 && trace.isLive()) remoteThoughtStarted = SystemClock.uptimeMillis();
-                    int available = SAVED_REASONING_LIMIT - answer.reasoning.length();
-                    int end = Math.min(text.length(), available);
-                    if (end > 0 && end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) end--;
-                    String delta = end > 0 ? text.substring(0, end) : "";
-                    answer.reasoning += delta;
-                    if (trace.isLive()) {
-                        answer.thinkingMillis = remoteThoughtBefore + SystemClock.uptimeMillis() - remoteThoughtStarted;
-                        trace.showReasoning(delta);
-                        if (answer.text.isEmpty()) bubble.setVisibility(GONE);
-                    }
-                });
-            }
+                WEB_LINK.matcher(prompt.text).find(), requestTitle, instructions,
+                store.preferences.getBoolean(ProfileStore.SEND_REMINDER, true) ? LatestReminder.current(getContext(), profile) : "");
+        store.replies.start(session, prompt, answer, regenerate, resume, learnMemory, instructions,
+                credentials, history, conversation, options);
+    }
 
-            @Override public void onWebEvent(org.json.JSONObject event) {
-                post(() -> {
-                    if (generation != remoteGeneration || response != answer || !trace.isLive()) return;
-                    if ("step_reasoning_done".equals(event.optString("type"))) completeThinkingTime(answer);
-                    trace.showToolEvent(event);
-                    if (answer.text.isEmpty()) bubble.setVisibility(trace.getVisibility() == VISIBLE ? GONE : VISIBLE);
-                });
-            }
+    void updateStream(ChatStore.Message answer, String thought, org.json.JSONObject event) {
+        if (response != answer || responseView == null) return;
+        ReplyTraceView trace = traceOf(responseView);
+        if (thought != null || event != null) {
+            if (!trace.isLive()) return;
+            if (event != null) trace.showToolEvent(event);
+            else trace.showReasoning(thought);
+            if (answer.text.isEmpty()) responseView.setVisibility(trace.getVisibility() == VISIBLE ? GONE : VISIBLE);
+            return;
+        }
+        if (trace.isLive()) finishTrace(answer, trace);
+        responseView.setVisibility(VISIBLE);
+        responseView.setTextColor(replyInk);
+        if (responseView instanceof ChatMessageText messageText) messageText.waiting(false);
+        markdown.answer(responseView, answer.text, true);
+    }
 
-            @Override public void onText(String text, boolean thinking) {
-                post(() -> {
-                    if (generation != remoteGeneration || response != answer) return;
-                    if (!text.isEmpty()) {
-                        answer.text += text;
-                        if (trace.isLive()) {
-                            completeThinkingTime(answer);
-                            finishTrace(answer, trace);
-                        }
-                        bubble.setVisibility(VISIBLE);
-                        bubble.setTextColor(replyInk);
-                        if (bubble instanceof ChatMessageText messageText) messageText.waiting(false);
-                        markdown.answer(bubble, answer.text, true);
-                    }
-                });
-            }
+    void streamHistoryChanged(ChatStore.Session changed) {
+        if (changed == session) refreshSessionTitle();
+        actions.onHistoryChanged();
+    }
 
-            @Override public void onMetadata(String titleText, String citations, String calls) {
-                post(() -> {
-                    if (generation != remoteGeneration || response != answer) return;
-                    if (!citations.isEmpty()) answer.citations = ReplySources.merge(oldCitations, citations, citationOffset);
-                    if (!calls.isEmpty()) answer.toolCalls = calls;
-                    if (requestTitle && session.customTitle.isEmpty() && session.generatedTitle.isEmpty()) {
-                        String clean = titleText.replaceAll("\\s+", " ").trim();
-                        int end = clean.offsetByCodePoints(0, Math.min(80, clean.codePointCount(0, clean.length())));
-                        if (end > 0) {
-                            session.generatedTitle = clean.substring(0, end);
-                            refreshSessionTitle();
-                            actions.onHistoryChanged();
-                        }
-                    }
-                });
-            }
-
-            @Override public void onFinished(String error) {
-                post(() -> {
-                    if (generation != remoteGeneration || response != answer) return;
-                    remoteRequest = null;
-                    answer.replyError = error == null ? "" : error;
-                    if (error != null && generatingVersion && answer.text.isEmpty() && !answer.versions.isEmpty()) {
-                        showNotice(error);
-                    }
-                    finishReply(error != null);
-                    if (error == null && !answer.text.isEmpty() && credentials.sameAccount(profile.credentials())) {
-                        if (learnMemory) store.learnSessionMemory(replySession, prompt, credentials);
-                        store.compactContext(replySession, credentials, instructions, true, null);
-                    }
-                });
-            }
-        });
+    boolean streamFinished(ReplyJobs.Job job, String error) {
+        if (session != job.session || response != job.answer) return false;
+        if (error != null && generatingVersion && response.text.isEmpty() && !response.versions.isEmpty()) showNotice(error);
+        finishReply(error != null);
+        return true;
     }
 
     private void resumeReply(ChatStore.Message answer, TextView bubble) {
+        session.pinMessage(answer);
         if (answer.remote && !connectedMode()) {
             showNotice(AppLanguage.text("请先在调用管理中设置 API Key"));
             return;
@@ -2099,8 +2082,10 @@ final class ChatPage extends FrameLayout {
         int cadence = replyCodePoints < 80 ? 38 : 12;
         int count = Math.min(replyCodePoints, 1 + (int) ((elapsed - wait) / cadence));
         response.text = replyText.substring(0, replyText.offsetByCodePoints(0, count));
-        responseView.setTextColor(replyInk);
-        markdown.answer(responseView, response.text, true);
+        if (responseView != null) {
+            responseView.setTextColor(replyInk);
+            markdown.answer(responseView, response.text, true);
+        }
         if (count >= replyCodePoints) finishReply(false);
         else postDelayed(nextChunk, 48);
     }
@@ -2108,36 +2093,38 @@ final class ChatPage extends FrameLayout {
     private void finishReply(boolean interrupted) {
         removeCallbacks(nextChunk);
         if (response == null) return;
-        if (response.remote) completeThinkingTime(response);
-        remoteGeneration++;
-        if (remoteRequest != null) {
-            remoteRequest.cancel();
-            remoteRequest = null;
-        }
-        response.pending = false;
-        response.stopped = interrupted;
-        if (responseView instanceof ChatMessageText messageText) messageText.waiting(false);
-        boolean restoredVersion = false;
-        boolean detachedTail = false;
-        if (!interrupted) response.continuation = "";
-        if (generatingVersion) {
-            boolean manuallyStopped = interrupted && response.replyError.isEmpty();
-            if (!response.text.isEmpty() || manuallyStopped) {
-                detachedTail = session.addReplyVersion(response);
-            } else if (!response.versions.isEmpty()) {
-                response.selectVersion(response.versionIndex);
-                restoredVersion = true;
+        ReplyJobs.Job job = store.replies.get(session);
+        if (job != null) job.remove();
+        var result = job != null ? job.finishMessage(interrupted)
+                : ReplyJobs.settle(session, response, generatingVersion, resumingVersion, interrupted);
+        boolean restoredVersion = result.restoredVersion();
+        boolean detachedTail = result.detachedTail();
+        ChatStore.Message completed = response;
+        boolean autoRead = !interrupted && completed.remote && !readAloud.isMuted() && !completed.text.isEmpty();
+        if (responseView == null) {
+            boolean onPath = session.messages.contains(completed);
+            response = null;
+            detachStream();
+            saveSession();
+            refreshComposer();
+            if (detachedTail && displayedEnd() > session.messages.size()) redrawMessages();
+            if (job != null && job.route != null && job.route.row != completed) {
+                int index = session.messages.indexOf(job.route.row);
+                if (index >= 0 && messageRow(index) instanceof LinearLayout visible) {
+                    keepReplyResizeAnchor();
+                    updateReplyFooter(job.route.row, (TextView) visible.getChildAt(1), false);
+                }
             }
+            if (autoRead && onPath) readReply(completed, null, true);
+            return;
         }
-        if (resumingVersion) response.updateVersion();
+        if (responseView instanceof ChatMessageText messageText) messageText.waiting(false);
         renderSavedReply(response, responseView);
         ReplyTraceView trace = traceOf(responseView);
         if (restoredVersion) trace.reset();
         if (response.remote) finishTrace(response, trace);
         updateReplyFooter(response, responseView, true);
-        ChatStore.Message completed = response;
         View completedRow = (View) responseView.getParent();
-        boolean autoRead = !interrupted && completed.remote && !readAloud.isMuted() && !completed.text.isEmpty();
         response = null;
         responseView = null;
         generatingVersion = false;
@@ -2148,16 +2135,6 @@ final class ChatPage extends FrameLayout {
         refreshComposer();
         updateReplyViewport();
         if (autoRead) readReply(completed, completedRow.findViewWithTag("read-reply"), true);
-        boolean jumpTop = returnToTopAfterReply;
-        returnToTopAfterReply = false;
-        if (jumpTop && !interrupted && !closed) jumpToTop();
-    }
-
-    private void completeThinkingTime(ChatStore.Message answer) {
-        if (remoteThoughtStarted == 0) return;
-        answer.thinkingMillis = remoteThoughtBefore + SystemClock.uptimeMillis() - remoteThoughtStarted;
-        remoteThoughtBefore = answer.thinkingMillis;
-        remoteThoughtStarted = 0;
     }
 
     private void saveSession() {
@@ -2190,7 +2167,10 @@ final class ChatPage extends FrameLayout {
         showSessionAtTop = false;
         followLatest = followBottom;
         easingReplyTail = false;
+        pageGeneration++;
+        pagingMessages = false;
         messages.removeAllViews();
+        responseView = null;
         firstDisplayed = start;
         for (int i = start; i < Math.min(end, session.messages.size()); i++)
             appendMessage(session.messages.get(i));
@@ -2208,36 +2188,68 @@ final class ChatPage extends FrameLayout {
         int margin = dp(getContext(), 160);
         if (older ? firstDisplayed == 0 || scroll.getScrollY() > margin
                 : displayedEnd() == session.messages.size() || distanceFromLatest() > margin) return;
-        if (response != null && messages.getChildCount() >= MESSAGE_WINDOW) return;
+        // Decode disk-backed rows before the frame that inserts them. A jump or a
+        // conversation switch invalidates the pending insertion, never the reply.
         ChatStore.Session selected = session;
-        int start = firstDisplayed;
+        int start = firstDisplayed, endBefore = displayedEnd();
+        int generation = ++pageGeneration;
+        int batch = MESSAGE_PAGE / 3;
         pagingMessages = true;
-        scroll.postOnAnimation(() -> {
+        Runnable insert = () -> {
+            if (generation != pageGeneration) return;
             pagingMessages = false;
-            if (session != selected || firstDisplayed != start || promptEdit != null || alignHistoryMatch
+            if (closed || session != selected || firstDisplayed != start || displayedEnd() != endBefore
+                    || promptEdit != null || alignHistoryMatch || pendingConversation != null
                     || drawerMoving || showSessionAtBottom || showSessionAtTop || versionAnchor != null) return;
+            if (older ? scroll.getScrollY() > margin : distanceFromLatest() > margin) return;
             followLatest = false;
             keepReplyResizeAnchor();
             if (older) {
-                int prepend = Math.min(MESSAGE_PAGE, firstDisplayed);
+                int prepend = Math.min(batch, firstDisplayed);
                 firstDisplayed -= prepend;
                 for (int i = 0; i < prepend; i++) appendMessage(session.messages.get(firstDisplayed + i), i);
             } else {
                 int from = displayedEnd();
-                int end = Math.min(from + MESSAGE_PAGE, session.messages.size());
+                int end = Math.min(from + batch, session.messages.size());
                 for (int i = from; i < end; i++) appendMessage(session.messages.get(i));
             }
             int overflow = messages.getChildCount() - MESSAGE_WINDOW;
-            if (overflow > 0 && response == null && scroll.getHeight() > 0) {
+            if (overflow > 0 && scroll.getHeight() > 0) {
                 View edge = messages.getChildAt(older ? messages.getChildCount() - overflow : overflow - 1);
                 int top = scroll.getScrollY();
                 if (older ? edge.getTop() > top + scroll.getHeight() && edge.getHeight() > 0
                         : edge.getBottom() < top && edge.getHeight() > 0) {
-                    messages.removeViews(older ? messages.getChildCount() - overflow : 0, overflow);
+                    int first = older ? messages.getChildCount() - overflow : 0;
+                    if (responseView != null) {
+                        int row = messages.indexOfChild((View) responseView.getParent());
+                        if (row >= first && row < first + overflow) responseView = null;
+                    }
+                    messages.removeViews(first, overflow);
                     if (!older) firstDisplayed += overflow;
                 }
             }
-        });
+        };
+        if (selected.messages instanceof HistoryPages pages) {
+            Runnable warm = pages.prefetch(older ? Math.max(0, start - batch) : endBefore,
+                    older ? start : Math.min(pages.size(), endBefore + batch));
+            if (warm != null && !conversationReader.isShutdown()) {
+                conversationReader.execute(() -> {
+                    try {
+                        warm.run();
+                        scroll.postOnAnimation(insert);
+                    } catch (IllegalStateException badPage) {
+                        scroll.post(() -> {
+                            if (!closed && generation == pageGeneration) {
+                                pagingMessages = false;
+                                showNotice(AppLanguage.text("无法读取这条历史对话"));
+                            }
+                        });
+                    }
+                });
+                return;
+            }
+        }
+        scroll.postOnAnimation(insert);
     }
 
     private void updateEmptyState() {
@@ -2257,11 +2269,6 @@ final class ChatPage extends FrameLayout {
 
     private void jumpToTop() {
         if (session.messages.isEmpty() || pendingConversation != null || promptEdit != null) return;
-        if (firstDisplayed != 0 && response != null) {
-            returnToTopAfterReply = true;
-            showNotice(AppLanguage.text("回复完成后将回到顶部"));
-            return;
-        }
         clearHistoryHighlight();
         cancelScrollJump();
         replyResizeAnchor = null;
@@ -2364,6 +2371,18 @@ final class ChatPage extends FrameLayout {
         bubble.onMenu(() -> showMessageMenu(message, bubble, null), false);
         messages.addView(answer, position, params);
         if (message.formatted) renderSavedReply(message, bubble);
+        if (message == response) {
+            responseView = bubble;
+            ReplyJobs.Job job = store.replies.get(session);
+            if (message.text.isEmpty()) {
+                trace.begin(job != null && job.options.thinking(), message.reasoning, message.toolCalls);
+                bubble.setTextColor(thoughtInk);
+                bubble.setText("•  •  •");
+                bubble.waiting(true);
+                bubble.setVisibility(trace.getVisibility() == VISIBLE ? GONE : VISIBLE);
+            } else finishTrace(message, trace);
+            return bubble;
+        }
         if (message.remote) {
             if (message.text.isEmpty()) bubble.setVisibility(GONE);
             finishTrace(message, trace);
@@ -2530,11 +2549,17 @@ final class ChatPage extends FrameLayout {
             refreshComposer();
         }
         stopReadingReply();
-        finishReply(true);
+        ReplyJobs.Job job = store.replies.get(session);
+        if (job == null) finishReply(true);
         if (group.getParent() != messages) return;
         keepVersionAnchor(group);
         int offset = versionAnchor.bottomOffset();
-        session.switchPrompt(message, index);
+        if (job == null) session.switchPrompt(message, index);
+        else {
+            job.navigate(() -> session.switchPrompt(message,index));
+            response = job.answer;
+            responseView = null;
+        }
         rebuildMessageTail(rowIndex);
         versionAnchor = new VersionAnchor(messages.getChildAt(rowIndex), offset);
         refreshSessionTitle();
@@ -2652,9 +2677,9 @@ final class ChatPage extends FrameLayout {
         setVoiceMode(false);
         focusInput();
         showAttachments();
-        postDelayed(() -> {
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
             result.pending = false;
-            if (attachments.contains(result)) showAttachments();
+            store.replies.attachmentReady(result);
         }, 420);
     }
 
@@ -2696,6 +2721,21 @@ final class ChatPage extends FrameLayout {
     private void selectReplyVersion(ChatStore.Message message, TextView bubble, int index) {
         View answer = (View) bubble.getParent();
         if (answer == null || answer.getParent() != messages || index == message.versionIndex) return;
+        ReplyJobs.Job job = store.replies.get(session);
+        if (job != null && (job.route != null || session.messages.indexOf(response) >= session.messages.indexOf(message))) {
+            int rowIndex = messages.indexOfChild(answer);
+            int offset = answer.getTop() - scroll.getScrollY();
+            if (readingMessage == message) stopReadingReply();
+            job.navigate(() -> session.switchReply(message,index));
+            response = job.answer;
+            responseView = null;
+            followLatest = false;
+            rebuildMessageTail(rowIndex);
+            replyResizeAnchor = new ViewportAnchor(messages.getChildAt(rowIndex),offset);
+            store.writeSession(session,this::showHistorySaveResult);
+            actions.onHistoryChanged();
+            return;
+        }
         if (response != null && session.messages.indexOf(response) >= session.messages.indexOf(message)) {
             finishReply(true);
             if (answer.getParent() != messages || index == message.versionIndex) return;
@@ -2740,7 +2780,8 @@ final class ChatPage extends FrameLayout {
         LinearLayout answer = (LinearLayout) bubble.getParent();
         clearReplyFooter(answer);
         int replyIndex = firstDisplayed + messages.indexOfChild(answer);
-        ChatStore.Message prompt = replyIndex > 0 ? session.messages.get(replyIndex - 1) : null;
+        boolean latestReply = replyIndex >= 0 && replyIndex == lastReplyBefore(session.messages.size());
+        ChatStore.Message prompt = latestReply && replyIndex > 0 ? session.messages.get(replyIndex - 1) : null;
         if (message.stopped) {
             TextView stopped = text(c, message.replyError.isEmpty() ? AppLanguage.text("已停止") : message.replyError, 15, replyHint, false);
             answer.addView(stopped, linear(c, MATCH, WRAP));
@@ -2775,7 +2816,7 @@ final class ChatPage extends FrameLayout {
             labelParams.leftMargin = dp(c, 6);
             badge.addView(text(c, label, 13, skin.ink, false), labelParams);
             answer.addView(badge, linear(c, WRAP, 33));
-        } else if (keyGuide) {
+        } else if (latestReply && keyGuide) {
             TextView sources = action(c, AppLanguage.text("打开 DeepSeek API Keys"), skin.subtle, this::openKeyPortal);
             sources.setTextSize(13);
             sources.setPadding(dp(c, 10), 0, dp(c, 10), 0);
@@ -2786,7 +2827,6 @@ final class ChatPage extends FrameLayout {
             sources.setCompoundDrawablePadding(dp(c, 5));
             answer.addView(sources, linear(c, WRAP, 33));
         }
-        boolean latestReply = replyIndex >= 0 && replyIndex == lastReplyBefore(session.messages.size());
         int versionCount = message.versions.size();
         if (!latestReply && versionCount < 2) return;
         LinearLayout controls = new LinearLayout(c);
@@ -2820,6 +2860,16 @@ final class ChatPage extends FrameLayout {
         }
     }
 
+    private void appendUsage(LinearLayout controls, ChatStore.Message message) {
+        if (message.usage == null) return;
+        ImageButton usage = replyControl(R.drawable.ic_usage_outline_20, AppLanguage.text("本轮消耗额度"));
+        usage.setOnClickListener(v -> {
+            if (message.usage != null && session.messages.indexOf(message)==lastReplyBefore(session.messages.size()))
+                new UsageSheet(getContext(),message.usage,session,message.createdAt,conversationReader).show();
+        });
+        controls.addView(usage, linear(getContext(),38,36));
+    }
+
     private void appendReplyActions(LinearLayout controls, ChatStore.Message message, TextView bubble,
                                     boolean canRegenerate) {
         Context c = getContext();
@@ -2836,6 +2886,7 @@ final class ChatPage extends FrameLayout {
         read.setEnabled(!message.text.isEmpty());
         controls.addView(copy, linear(c, 38, 36));
         controls.addView(read, linear(c, 38, 36));
+        appendUsage(controls,message);
         if (readingMessage == message) setReadingButton(read);
         controls.addView(new View(c), new LinearLayout.LayoutParams(0, 1, 1));
         ImageButton regenerate = replyControl(R.drawable.reply_regenerate, AppLanguage.text("重新生成"));

@@ -15,6 +15,7 @@ final class HistorySearch {
     private static final int LEADING_CONTEXT = 6;
     private static final Pattern WHITESPACE = Pattern.compile("[\\s\\p{Z}]+");
     private final Pattern keyword;
+    private final boolean multiWord;
 
     record Range(int start, int end) {}
     record Fragment(String text, List<Range> matches) {}
@@ -46,7 +47,9 @@ final class HistorySearch {
                 resolved.add(decision);
                 if (choice == ordered.peekLast() && offset == -1) {
                     long stamp = decision.selected() ? ancestor.createdAt : versionTime(ancestor, choice.version());
-                    return stamp == createdAt ? new Navigation(resolved, ancestor) : null;
+                    boolean savedDuringRegeneration = ancestor.pending && !ancestor.fromUser
+                            && versionTime(ancestor,choice.version()) == createdAt;
+                    return stamp == createdAt || savedDuringRegeneration ? new Navigation(resolved, ancestor) : null;
                 }
                 if (decision.selected()) {
                     start = index + 1;
@@ -99,6 +102,7 @@ final class HistorySearch {
     }
 
     private HistorySearch(String query) {
+        multiWord = query.indexOf(' ') >= 0;
         keyword = Pattern.compile(Pattern.quote(query), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
@@ -121,21 +125,21 @@ final class HistorySearch {
                 int selected = message.fromUser ? message.branchIndex : message.versionIndex;
                 int offset = i - start;
                 if (count == 0) {
-                    collect(hits, message.text, path, offset, message.createdAt, updatedAt);
+                    collect(hits, message.text, message.reasoning, path, offset, message.createdAt, updatedAt);
                     continue;
                 }
                 Choice active = new Choice(path, offset, selected, message.fromUser);
-                collect(hits, message.text, active, -1, message.createdAt, updatedAt);
+                collect(hits, message.text, message.reasoning, active, -1, message.createdAt, updatedAt);
                 for (int version = 0; version < count; version++) {
                     if (version == selected) continue;
                     Choice alternate = new Choice(path, offset, version, message.fromUser);
                     if (message.fromUser) {
                         ChatStore.UserBranch branch = message.branches.get(version);
                         if (branch == null) continue;
-                        collect(hits, branch.text(), alternate, -1, branch.createdAt(), updatedAt);
+                        collect(hits, branch.text(), "", alternate, -1, branch.createdAt(), updatedAt);
                     } else {
                         ChatStore.ReplyVersion reply = message.versions.get(version);
-                        collect(hits, reply.text(), alternate, -1, reply.createdAt(), updatedAt);
+                        collect(hits, reply.text(), reply.reasoning(), alternate, -1, reply.createdAt(), updatedAt);
                     }
                     List<ChatStore.Message> following = tail(message, version);
                     if (!following.isEmpty()) pending.add(new Line(following, alternate));
@@ -148,7 +152,17 @@ final class HistorySearch {
         return label.matches().isEmpty() && hits.isEmpty() ? null : new Result(label, hits);
     }
 
-    private void collect(List<MessageMatch> hits, String text, Choice path, int offset, long stamp, long updatedAt) {
+    private void collect(List<MessageMatch> hits, String text, String reasoning, Choice path, int offset,
+                         long stamp, long updatedAt) {
+        int before = hits.size();
+        collectText(hits, text, path, offset, stamp, updatedAt);
+        if (before == hits.size() && !reasoning.isEmpty())
+            collectText(hits, reasoning, path, offset, stamp, updatedAt);
+    }
+
+    private void collectText(List<MessageMatch> hits, String text, Choice path, int offset, long stamp, long updatedAt) {
+        // Avoid normalizing and copying long Markdown for every non-match.
+        if (!multiWord && !keyword.matcher(text).find()) return;
         String content = singleLine(text);
         Matcher match = keyword.matcher(content);
         if (match.find()) hits.add(new MessageMatch(fragment(content, match.start(), match.end()),

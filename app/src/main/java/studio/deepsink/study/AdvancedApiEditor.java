@@ -239,6 +239,10 @@ final class AdvancedApiEditor extends LinearLayout {
                 记忆请求需返回含 memories 数组的 JSON 文本，压缩请求需返回 goal、constraints、decisions、progress、open_questions、references。
                 独立搜索或阅读响应的 context 为背景文字，sources 为来源数组，各项可含 title、url、snippet、site_name。
                 """), 13, skin.hint, false);
+        if (AdvancedApi.inputName(kind) != null) {
+            String tip = kind == AdvancedApi.Kind.MEMORY ? "记忆提取的 system.content 是可编辑的提示词，按原文发送。保留 <Memory Input>，它会填入已有记忆、本轮用户消息和助手回复。返回 JSON，memories 为新增字符串数组，可选 updates 为 from、to 对象数组，deletions 为旧条目字符串数组。" : "上下文压缩的 system.content 是可编辑的提示词，按原文发送。保留 <Compaction Input>，它会填入旧摘要和待压缩的历史。返回 JSON 对象，goal 为字符串，constraints、decisions、progress、open_questions、references 为字符串数组。";
+            help.setText(AppLanguage.text(tip) + "\n\n" + help.getText());
+        }
         help.setTextIsSelectable(true);
         android.text.SpannableString instructions = new android.text.SpannableString(help.getText());
         for (String heading : new String[]{AppLanguage.text("占位符"), AppLanguage.text("请求格式"), AppLanguage.text("响应映射")}) {
