@@ -36,6 +36,19 @@ const textSelection = createTextSelection(document.getElementById('root')!)
 const updateHorizontalThumb = createHorizontalScrollThumb(horizontalSelector)
 
 let heightFrame = 0
+let lastHeight = -1, lastRevision = -1, lastRegions = '', lastPending = false
+
+// Serializing a long AST must not block the frame that reveals the text.
+function saveAfterPaint(cache: RenderCache, id: number) {
+  setTimeout(() => {
+    if (revision !== id || currentCache !== cache) return
+    const snapshot = JSON.stringify(cache, function(key, value) {
+      return key === 'position' && this.type !== 'code' ? undefined : value
+    })
+    if (snapshot.length <= 512 * 1024) window.Android.saveRenderCache(id, snapshot)
+  }, 0)
+}
+
 function reportHeight() {
   if (heightFrame) return
   heightFrame = requestAnimationFrame(() => {
@@ -51,13 +64,18 @@ function reportHeight() {
     const pending = Array.from(content.querySelectorAll('[data-deepmilk-pending]'))
     const layoutPending = !content.firstElementChild || document.fonts.status === 'loading'
       || pending.some(node => !node.closest('[hidden]') && !node.hasAttribute('data-deepmilk-highlight'))
-    window.Android.height(Math.ceil(content.getBoundingClientRect().height), revision, JSON.stringify(regions), layoutPending)
+    const height = Math.ceil(content.getBoundingClientRect().height)
+    const geometry = JSON.stringify(regions)
+    if (revision !== lastRevision || height !== lastHeight || layoutPending !== lastPending || geometry !== lastRegions) {
+      window.Android.height(height, revision, geometry, layoutPending)
+      lastRevision = revision
+      lastHeight = height
+      lastRegions = geometry
+      lastPending = layoutPending
+    }
     if (!cacheReported && currentCache?.ast && content.firstElementChild && !pending.length) {
       cacheReported = true
-      const snapshot = JSON.stringify(currentCache, function(key, value) {
-        return key === 'position' && this.type !== 'code' ? undefined : value
-      })
-      if (snapshot.length <= 512 * 1024) window.Android.saveRenderCache(revision, snapshot)
+      saveAfterPaint(currentCache, revision)
     }
     updateHorizontalThumb()
     textSelection.scheduleDraw()
@@ -71,12 +89,15 @@ window.DeepMilk = {
   selectAll: textSelection.selectAll,
   clearSelection: textSelection.clear,
   render(data:any) {
-    document.documentElement.lang = data.language === 'en' ? 'en' : 'zh'
     revision = data.revision
-    document.body.className = data.dark ? 'dark' : 'light'
-    document.body.classList.toggle('milk', Boolean(data.milk))
-    document.body.toggleAttribute('data-ds-dark-theme', data.dark)
-    document.getElementById('root')!.className = data.reasoning ? 'ds-think-content' : ''
+    const root = document.getElementById('root')!
+    const lang = data.language === 'en' ? 'en' : 'zh'
+    const theme = (data.dark ? 'dark' : 'light') + (data.milk ? ' milk' : '')
+    const mode = data.reasoning ? 'ds-think-content' : ''
+    if (document.documentElement.lang !== lang) document.documentElement.lang = lang
+    if (document.body.className !== theme) document.body.className = theme
+    document.body.toggleAttribute('data-ds-dark-theme', Boolean(data.dark))
+    if (root.className !== mode) root.className = mode
     const cache = data.streaming ? null : readRenderCache(data.cachedRender)
     render({...data, cache, restored: Boolean(cache?.ast)})
   }

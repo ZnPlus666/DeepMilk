@@ -57,3 +57,62 @@ test('invalid render caches fall back while valid caches retain math/code/diagra
   const value = {ast: {type: 'root', children: []}, math: {x: {html: 'formula'}}, highlights: {js: 'code'}, diagrams: {chart: '<svg/>'}}
   assert.deepEqual(readRenderCache(JSON.stringify(value)), value)
 })
+
+const {createStreamParser} = await load('upstream/services/markdown/stream.ts')
+
+test('each partial reply matches a fresh parse, including offsets and incomplete blocks', () => {
+  for (const reply of [
+    '# 开始\n\n你好🌏，**加粗**。\n\n第二段\n\n~~~js\nconst a = 1\n~~~\n\nend',
+    'A\n\n- item\n\n  more\n\n- next\n\n> hello\n> world\n\nok',
+    'A\n\n| x | y |\n|---|---|\n|2|3|\n\n$$\nx^2\n$$\n\n$x$',
+    'A\n\n[see][id]\n\nnew\n\n[id]: https://example.org\n\n[^1]: note',
+    'abc\n\n[citation:1]。\n\nB\n\n~~~mermaid\ngraph TD\nA-->B',
+    'A\n\nSetext\n===\n\n   text\n\n\n\tTail\n\n\uFEFFmore',
+    'A\r\n\r\nB\n\nC\n\n<x>\n\n<div>\nabc\n\ndef',
+    'A\n\n$$\n\nblock\n\n$$\n\ntrailing\n\n',
+  ]) {
+    const incremental = createStreamParser()
+    for (let i = 1; i <= reply.length; ++i) {
+      const text = reply.slice(0, i)
+      const options = {sources: [], disableLink: false}
+      assert.deepEqual(incremental(text, options), parse(text, options), JSON.stringify(text))
+    }
+  }
+})
+
+test('stable paragraphs keep identity, edits, references and source changes stay fresh', () => {
+  const stream = createStreamParser()
+  const options = {sources: [], disableLink: false}
+  const first = stream('**A**\n\nB', options)
+  const next = stream('**A**\n\nBC', {...options, sources: []})
+  assert.equal(first.children[0], next.children[0])
+  assert.equal(next, stream('**A**\n\nBC', options))
+  assert.deepEqual(first, parse('**A**\n\nB', options))
+  const changed = 'New\n\n[citation:1] [here](https://example.org)'
+  for (const disableLink of [false, true]) {
+    for (const title of ['one','two']) {
+      const flags = {disableLink, sources: [{index: 1, title}]}
+      assert.deepEqual(stream(changed, flags), parse(changed, flags))
+    }
+  }
+})
+
+test('ordinary chat fast path preserves source ranges; syntax always gets the full parser', () => {
+  const stream = createStreamParser()
+  const options = {disableLink:false, sources:[]}
+  for (const value of ['中文测试 😊 🎶', 'a b', '  spaces', 'x  ', 'a\tb', '😅！', '\uFEFFhi',
+    '1. list', 'www.example.com', 'test@sample.com', '<a>', '&amp;', 'x\u0000y', 'x\nY',
+    'hello\n\n中文 😊', 'hello\n\n中文 😊！', '# Head\n\n**new**']) {
+    assert.deepEqual(stream(value, options), parse(value, options))
+  }
+})
+
+test('interrupted math cannot blank a reply or poison subsequent updates', () => {
+  const stream = createStreamParser()
+  const options = {disableLink:false, sources:[]}
+  stream('Hello.\n\n', options)
+  const broken = stream('Hello.\n\n\\[ 1. first\n> quote\n~~~ \n ', options)
+  assert.ok(nodes(broken).some(n => n.value?.includes('Hello.')))
+  const fixed = 'Hello.\n\n$$\nx^2\n$$'
+  assert.deepEqual(stream(fixed, options), parse(fixed, options))
+})

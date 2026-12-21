@@ -128,9 +128,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
     private boolean sendCameraPhoto;
     private final ExecutorService historyTransfer = Executors.newSingleThreadExecutor();
     private boolean loadingRecentPhotos;
-    private boolean transferringHistory;
     private HistoryTransferDialog activeHistoryTransfer;
-    private Future<?> historyTransferJob;
     private boolean clearingCache;
     private FrameLayout sheet;
     private TextView centerNotice;
@@ -160,7 +158,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         skin = colors(this);
         gitHubUpdates = new GitHubUpdates(this, this::showNotice,
                 available -> { if (settings != null) settings.setUpdateAvailable(available); },
-                () -> settings != null && !transferringHistory);
+                () -> settings != null && activeHistoryTransfer == null);
         voice = VoicePicker.fromPreference(store.preferences.getInt("voice", 2));
         root = new FrameLayout(this);
         root.setBackgroundColor(skin.page);
@@ -679,11 +677,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
             cameraPhotoToRead = null;
         }
         if (root != null) root.removeCallbacks(refreshUiFont);
-        if (historyTransferJob != null) historyTransferJob.cancel(true);
-        if (activeHistoryTransfer != null) {
-            activeHistoryTransfer.fetch.cancel();
-            activeHistoryTransfer.dialog.dismiss();
-        }
+        if (activeHistoryTransfer != null) activeHistoryTransfer.dispose();
         cancelHistorySearch();
         historySearchWorker.shutdownNow();
         attachmentReader.shutdown();
@@ -1165,13 +1159,13 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
     }
 
     private void confirmDeleteAllHistory() {
-        if (transferringHistory) {
+        if (activeHistoryTransfer != null) {
             showNotice(AppLanguage.text("正在处理历史对话，请稍候"));
         } else if (store.sessions().isEmpty()) {
             showNotice(AppLanguage.text("没有可删除的历史对话"));
         } else {
             showRemovalDialog(AppLanguage.text("删除所有历史对话？"), AppLanguage.text("删除后，所有本机对话和附件将不可恢复。"), AppLanguage.text("删除全部"), () -> {
-                if (transferringHistory) {
+                if (activeHistoryTransfer != null) {
                     showNotice(AppLanguage.text("正在处理历史对话，请稍候"));
                     return;
                 }
@@ -1467,7 +1461,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
                     recreate();
                 }, this::changePersonalization, this::chooseHistorySource, () -> pickHistoryArchive(false),
                 this::openDeepSeekTopUp, this::confirmDeleteAllHistory, this::loadHistorySize,
-                this::confirmClearCache, this::loadCacheSize, this::applyUiFont, () -> gitHubUpdates.check(true), this::showNotice);
+                this::confirmClearCache, this::loadCacheSize, chat::setThoughtDisplay, this::applyUiFont, () -> gitHubUpdates.check(true), this::showNotice);
         settings.setUpdateAvailable(gitHubUpdates.updateAvailable());
         settings.setClickable(true);
         padToSafeArea(settings);
@@ -1499,7 +1493,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
     }
 
     private void pickHistoryArchive(boolean importing) {
-        if (transferringHistory) {
+        if (activeHistoryTransfer != null) {
             showNotice(AppLanguage.text("正在处理历史对话，请稍候"));
             return;
         }
@@ -1597,20 +1591,25 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
                 new DialogAction(AppLanguage.text("替换本机历史"), 0xffdf504d, () -> importHistory(source, HistoryImportMode.REPLACE, link)));
     }
 
+    private HistoryTransferDialog beginTransfer(String operation, String status) {
+        activeHistoryTransfer = new HistoryTransferDialog(this, root, operation, status, finished -> {
+            if (activeHistoryTransfer == finished) activeHistoryTransfer = null;
+        });
+        return activeHistoryTransfer;
+    }
+
     private void importHistory(Uri source, HistoryImportMode mode, HistoryLinks.Input link) {
-        if (transferringHistory) return;
-        transferringHistory = true;
+        if (activeHistoryTransfer != null) return;
         Set<String> existing = new java.util.HashSet<>();
-        var loading = new HistoryTransferDialog(AppLanguage.text("导入"), AppLanguage.text(
+        var loading = beginTransfer(AppLanguage.text("导入"), AppLanguage.text(
                 link == null ? "正在读取备份…" : link.download() != null ? "正在下载备份…" : "正在读取分享…"));
         if (link != null) loading.allowCancel();
-        activeHistoryTransfer = loading;
         Runnable start = () -> {
             if (isDestroyed() || loading.fetch.cancelled()) return;
             if (mode == HistoryImportMode.MERGE) {
                 for (ChatStore.Session session : store.sessions()) existing.add(session.id);
             }
-            historyTransferJob = historyTransfer.submit(() -> readHistoryImport(source, mode, existing, loading, link));
+            loading.submit(historyTransfer, () -> readHistoryImport(source, mode, existing, loading, link));
         };
         store.whenHistoryReady(start);
     }
@@ -1661,9 +1660,7 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
             cleanImport(result, Collections.emptySet());
             return;
         }
-        loading.dialog.setCancelable(false);
-        loading.cancelButton.setVisibility(View.GONE);
-        loading.render(0, -1, AppLanguage.text("正在保存导入结果…"));
+        loading.saving();
         String summary = result.details();
         int failed = result.failed();
         int duplicates = result.duplicates();
@@ -1718,106 +1715,6 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
         });
     }
 
-    private final class HistoryTransferDialog {
-        private final Dialog dialog = new Dialog(MainActivity.this);
-        private final String operation;
-        private final TextView heading;
-        private final TextView status;
-        private final ProgressBar bar;
-        private final TextView confirm;
-        private long lastUpdate;
-        private boolean completed;
-
-        final HistoryFetch fetch = new HistoryFetch();
-        final TextView cancelButton = action(MainActivity.this,AppLanguage.text("取消"),0,() -> dialog.cancel());
-
-        void allowCancel() {
-            cancelButton.setVisibility(View.VISIBLE);
-            dialog.setCancelable(true);
-            dialog.setOnCancelListener(d -> {
-                if (completed) return;
-                fetch.cancel();
-                if (activeHistoryTransfer == this && historyTransferJob != null) historyTransferJob.cancel(true);
-            });
-        }
-
-        HistoryTransferDialog(String operation, String initialStatus) {
-            this.operation = operation;
-            dialog.setCancelable(false);
-            dialog.setCanceledOnTouchOutside(false);
-            heading = text(MainActivity.this, operation + AppLanguage.text("中，请勿关闭应用"), 16, skin.ink, true);
-            LinearLayout panel = SettingsPage.dialogCard(MainActivity.this, heading);
-            bar = new ProgressBar(MainActivity.this, null, android.R.attr.progressBarStyleHorizontal);
-            bar.setMax(1000);
-            bar.setIndeterminateTintList(ColorStateList.valueOf(skin.accent));
-            bar.setProgressTintList(ColorStateList.valueOf(skin.accent));
-            bar.setProgressBackgroundTintList(ColorStateList.valueOf(skin.border));
-            var barLayout = linear(MainActivity.this, MATCH, 9);
-            barLayout.leftMargin = barLayout.rightMargin = dp(MainActivity.this, 18);
-            panel.addView(bar, barLayout);
-
-            status = text(MainActivity.this, "", 14, skin.hint, false);
-            status.setGravity(Gravity.CENTER);
-            var statusLayout = linear(MainActivity.this, MATCH, WRAP);
-            statusLayout.leftMargin = statusLayout.rightMargin = dp(MainActivity.this, 18);
-            statusLayout.bottomMargin = dp(MainActivity.this, 16);
-            panel.addView(status, statusLayout);
-
-            confirm = action(MainActivity.this, AppLanguage.text("确定"), 0, dialog::dismiss);
-            confirm.setTextColor(skin.accentText);
-            panel.addView(confirm, linear(MainActivity.this, MATCH, 54));
-            confirm.setVisibility(View.GONE);
-            cancelButton.setVisibility(View.GONE);
-            cancelButton.setTextColor(skin.hint);
-            panel.addView(cancelButton, linear(MainActivity.this, MATCH, 54));
-
-            dialog.setOnDismissListener(ignored -> {
-                if (activeHistoryTransfer == this) {
-                    activeHistoryTransfer = null;
-                    historyTransferJob = null;
-                    transferringHistory = false;
-                }
-            });
-            render(0, -1, initialStatus);
-            SettingsPage.showCardDialog(root, dialog, panel, false);
-        }
-
-        void progress(long current, long total, String message) {
-            long now = android.os.SystemClock.uptimeMillis();
-            if (current != 0 && current != total && now - lastUpdate < 80) return;
-            lastUpdate = now;
-            runOnUiThread(() -> render(current, total, message));
-        }
-
-        void render(long current, long total, String message) {
-            if (isDestroyed() || completed) return;
-            bar.setIndeterminate(total <= 0);
-            if (total > 0) bar.setProgress((int) Math.min(1000, current * 1000 / total));
-            status.setText(message);
-        }
-
-        void complete(int success, int failed, int skipped, String details) {
-            String summary = AppLanguage.text("成功 ") + success + AppLanguage.text(" 个，失败 ") + failed + AppLanguage.text(" 个");
-            if (skipped > 0) summary += AppLanguage.text("\n跳过 ") + skipped + AppLanguage.text(" 个重复会话");
-            finish(failed >= 0, failed < 0 ? details : details == null ? summary : summary + "\n" + details);
-        }
-
-        void finish(boolean success, String message) {
-            if (isDestroyed() || isFinishing()) return;
-            completed = true;
-            cancelButton.setVisibility(View.GONE);
-            heading.setText(operation + (success ? AppLanguage.text("完成") : AppLanguage.text("失败")));
-            bar.setVisibility(View.GONE);
-            var layout = (LinearLayout.LayoutParams) status.getLayoutParams();
-            layout.topMargin = 0;
-            layout.bottomMargin = dp(MainActivity.this, 9);
-            status.setLayoutParams(layout);
-            status.setText(message);
-            confirm.setVisibility(View.VISIBLE);
-            confirm.requestFocus();
-        }
-    }
-
     private void replaceLocalHistory(List<ChatStore.Session> replacement, java.util.Map<String, String> records,
                                      Consumer<Boolean> complete) {
         ChatStore.Session active = store.find(chat.sessionId());
@@ -1867,16 +1764,14 @@ public final class MainActivity extends Activity implements ChatPage.Actions {
     }
 
     private void exportHistory(Uri destination) {
-        if (transferringHistory) return;
-        transferringHistory = true;
-        var loading = new HistoryTransferDialog(AppLanguage.text("导出"), AppLanguage.text("正在准备历史对话…"));
-        activeHistoryTransfer = loading;
+        if (activeHistoryTransfer != null) return;
+        var loading = beginTransfer(AppLanguage.text("导出"), AppLanguage.text("正在准备历史对话…"));
         // Let the dialog draw before taking a snapshot of any open conversations on the UI thread.
         store.afterHistoryWrites(() -> root.postOnAnimation(() -> root.postOnAnimation(() -> {
             if (isDestroyed() || isFinishing()) return;
             try {
                 var snapshot = store.snapshot();
-                historyTransferJob = historyTransfer.submit(() -> writeHistoryExport(destination, snapshot, loading));
+                loading.submit(historyTransfer, () -> writeHistoryExport(destination, snapshot, loading));
             } catch (OutOfMemoryError exhausted) {
                 loading.finish(false, AppLanguage.text("设备可用内存不足，无法准备导出"));
             } catch (RuntimeException unavailable) {

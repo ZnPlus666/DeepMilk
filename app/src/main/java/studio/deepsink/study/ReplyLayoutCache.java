@@ -4,7 +4,6 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.AtomicFile;
-import android.util.LruCache;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -34,39 +33,46 @@ final class ReplyLayoutCache {
 
     private final AtomicFile file;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final LruCache<ChatRichText.HeightKey, Integer> recent = new LruCache<>(LIMIT);
     private final Runnable write = this::flush;
-    private final CompletableFuture<Map<String, Integer>> initial;
-    private LinkedHashMap<String, Integer> heights;
+    private final LinkedHashMap<String, Integer> heights = new LinkedHashMap<>(LIMIT, .75f, true);
+    private boolean loaded;
     private boolean dirty;
 
     private ReplyLayoutCache(File cacheDirectory) {
         file = new AtomicFile(new File(cacheDirectory, "webview-reply-heights-v1"));
-        initial = CompletableFuture.supplyAsync(this::read, DISK);
+        CompletableFuture.supplyAsync(this::read, DISK).whenComplete((restored, error) ->
+                main.post(() -> {
+                    // New measurements win if layout completed before disk I/O.
+                    if (restored != null) {
+                        restored.putAll(heights);
+                        heights.clear();
+                        heights.putAll(restored);
+                        trim();
+                    }
+                    loaded = true;
+                    if (dirty) flush();
+                }));
     }
 
     Integer get(ChatRichText.HeightKey key) {
-        Integer height = recent.get(key);
-        if (height != null) return height;
-        height = saved().get(fingerprint(key));
-        if (height != null) recent.put(key, height);
-        return height;
+        return heights.get(key.fingerprint());
+    }
+
+    private void trim() {
+        while (heights.size() > LIMIT) heights.remove(heights.keySet().iterator().next());
     }
 
     void put(ChatRichText.HeightKey key, int height) {
-        Integer previous = recent.put(key, height);
-        if (previous != null && previous == height) return;
-        var entries = saved();
-        Integer persisted = entries.put(fingerprint(key), height);
+        Integer persisted = heights.put(key.fingerprint(), height);
         if (persisted != null && persisted == height) return;
-        if (entries.size() > LIMIT) entries.remove(entries.keySet().iterator().next());
+        trim();
         dirty = true;
         main.removeCallbacks(write);
         main.postDelayed(write, WRITE_DELAY_MS);
     }
 
     void flush() {
-        if (!dirty) return;
+        if (!loaded || !dirty) return;
         main.removeCallbacks(write);
         dirty = false;
         StringBuilder snapshot = new StringBuilder();
@@ -82,14 +88,6 @@ final class ReplyLayoutCache {
                 file.failWrite(stream);
             }
         });
-    }
-
-    private LinkedHashMap<String, Integer> saved() {
-        if (heights == null) {
-            heights = new LinkedHashMap<>(LIMIT, .75f, true);
-            heights.putAll(initial.join());
-        }
-        return heights;
     }
 
     private Map<String, Integer> read() {
@@ -108,16 +106,17 @@ final class ReplyLayoutCache {
         return restored;
     }
 
-    static String fingerprint(ChatRichText.HeightKey key) {
+    static String fingerprint(String source, boolean reasoning, int windowWidth, int densityDpi, int fontZoom,
+                              boolean dark, java.util.List<ReplySources.Source> sources, String language) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            StringBuilder metrics = new StringBuilder().append(key.windowWidth()).append('/')
-                    .append(key.densityDpi()).append('/').append(key.fontZoom()).append('/')
-                    .append(key.reasoning()).append('/').append(key.dark()).append('/').append(key.language());
-            for (ReplySources.Source source : key.sources()) metrics.append('/').append(source.number());
+            StringBuilder metrics = new StringBuilder("type3/").append(windowWidth).append('/')
+                    .append(densityDpi).append('/').append(fontZoom).append('/')
+                    .append(reasoning).append('/').append(dark).append('/').append(language);
+            for (ReplySources.Source item : sources) metrics.append('/').append(item.number());
             digest.update(metrics.toString().getBytes(StandardCharsets.US_ASCII));
             digest.update((byte) 0);
-            byte[] bytes = digest.digest(key.source().getBytes(StandardCharsets.UTF_8));
+            byte[] bytes = digest.digest(source.getBytes(StandardCharsets.UTF_8));
             StringBuilder hex = new StringBuilder(64);
             for (byte value : bytes) hex.append(Character.forDigit((value & 255) >>> 4, 16))
                     .append(Character.forDigit(value & 15, 16));

@@ -33,15 +33,16 @@ const text = (value: string): Text => ({ type: 'text', value })
  */
 export function toMdAst(
   input: string,
-  { sources, disableLink }: { sources: Source[] | undefined; disableLink: boolean }
+  { sources, disableLink }: { sources: Source[] | undefined; disableLink: boolean },
+  enableMath = true
 ): Root {
   const ast = fromMarkdown(input, {
     extensions: [
       // codeIndented 语法导致有前导空格的列表无法正常渲染
       { ...gfm(), disable: { null: ['codeIndented'] } },
-      math({ singleDollarTextMath: true }),
+      ...(enableMath ? [math({ singleDollarTextMath: true })] : []),
     ],
-    mdastExtensions: [gfmFromMarkdown(), mathFromMarkdown()],
+    mdastExtensions: enableMath ? [gfmFromMarkdown(), mathFromMarkdown()] : [gfmFromMarkdown()],
   })
   if (sources) {
     const sourcesByIndex = new Map(sources.map((source) => [source.index, source]))

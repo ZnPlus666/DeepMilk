@@ -13,9 +13,10 @@ import java.util.regex.Pattern;
 final class HistorySearch {
     private static final int PREVIEW_LENGTH = 34;
     private static final int LEADING_CONTEXT = 6;
+    private static final int SHORT_PREVIEW = 14;
     private static final Pattern WHITESPACE = Pattern.compile("[\\s\\p{Z}]+");
     private final Pattern keyword;
-    private final boolean multiWord;
+    private final Pattern rawKeyword;
 
     record Range(int start, int end) {}
     record Fragment(String text, List<Range> matches) {}
@@ -102,8 +103,15 @@ final class HistorySearch {
     }
 
     private HistorySearch(String query) {
-        multiWord = query.indexOf(' ') >= 0;
-        keyword = Pattern.compile(Pattern.quote(query), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        int flags = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+        keyword = Pattern.compile(Pattern.quote(query), flags);
+        if (query.indexOf(' ') < 0) rawKeyword = keyword;
+        else if (query.length() > 256) rawKeyword = null; // Avoid deep regex chains on pasted paragraphs.
+        else {
+            var words = new java.util.StringJoiner(WHITESPACE.pattern() + "+");
+            for (String word : query.split(" ")) words.add(Pattern.quote(word));
+            rawKeyword = Pattern.compile(words.toString(), flags);
+        }
     }
 
     Result find(ChatStore.Session session, String title, long updatedAt) {
@@ -161,12 +169,27 @@ final class HistorySearch {
     }
 
     private void collectText(List<MessageMatch> hits, String text, Choice path, int offset, long stamp, long updatedAt) {
-        // Avoid normalizing and copying long Markdown for every non-match.
-        if (!multiWord && !keyword.matcher(text).find()) return;
-        String content = singleLine(text);
-        Matcher match = keyword.matcher(content);
-        if (match.find()) hits.add(new MessageMatch(fragment(content, match.start(), match.end()),
-                new Target(path, offset, stamp), stamp > 0 ? stamp : updatedAt));
+        if (text.isEmpty()) return;
+        Matcher raw = rawKeyword == null ? null : rawKeyword.matcher(text);
+        if (raw != null && !raw.find()) return;
+        // Normalize a window around the first hit. Expand only when whitespace
+        // collapses too much context. Long pasted queries use the full text.
+        int radius = 2 * PREVIEW_LENGTH;
+        while (true) {
+            int lo = raw == null ? 0 : Math.max(0, raw.start() - radius);
+            int hi = raw == null ? text.length() : raw.end() + Math.min(radius, text.length() - raw.end());
+            String content = singleLine(text.substring(lo, hi));
+            Matcher match = keyword.matcher(content);
+            if (!match.find()) {
+                if (lo == 0 && hi == text.length()) return;
+            } else if ((lo == 0 || match.start() > 2 * SHORT_PREVIEW)
+                    && (hi == text.length() || content.length() - match.end() > 2 * PREVIEW_LENGTH)) {
+                hits.add(new MessageMatch(fragment(content, match.start(), match.end()),
+                        new Target(path, offset, stamp), stamp > 0 ? stamp : updatedAt));
+                return;
+            }
+            radius = radius > text.length() / 2 ? text.length() : radius * 2;
+        }
     }
 
     private static long versionTime(ChatStore.Message message, int index) {
@@ -185,7 +208,7 @@ final class HistorySearch {
         int count = text.codePointCount(0, text.length());
         int first = text.codePointCount(0, matchStart);
         int matchLength = text.codePointCount(matchStart, matchEnd);
-        int startPoint = count <= 14 ? 0 : Math.max(0, first - LEADING_CONTEXT);
+        int startPoint = count <= SHORT_PREVIEW ? 0 : Math.max(0, first - LEADING_CONTEXT);
         int lastPoint = Math.min(count, Math.max(startPoint + PREVIEW_LENGTH, first + matchLength));
         int start = text.offsetByCodePoints(0, startPoint);
         int end = text.offsetByCodePoints(0, lastPoint);

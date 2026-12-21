@@ -66,6 +66,7 @@ final class SettingsPage extends FrameLayout {
     private final SharedPreferences preferences;
     private final Runnable back, voice, pickAvatar, profileChanged, locationChanged;
     private final Runnable importHistory, exportHistory, openTopUp, deleteAllHistory, clearCache;
+    private final Consumer<ThoughtDisplay> applyThoughtDisplay;
     private final Runnable applyChatFont;
     private final Runnable checkUpdates;
     private final Consumer<String> showNotice;
@@ -93,7 +94,7 @@ final class SettingsPage extends FrameLayout {
                  Runnable importHistory, Runnable exportHistory,
                  Runnable openTopUp, Runnable deleteAllHistory, Consumer<LongConsumer> loadHistorySize,
                  Runnable clearCache, Consumer<LongConsumer> loadCacheSize,
-                 Runnable applyChatFont, Runnable checkUpdates, Consumer<String> showNotice) {
+                 Consumer<ThoughtDisplay> applyThoughtDisplay, Runnable applyChatFont, Runnable checkUpdates, Consumer<String> showNotice) {
         super(context);
         skin = colors(context);
         this.profile = profile;
@@ -115,6 +116,7 @@ final class SettingsPage extends FrameLayout {
         this.loadHistorySize = loadHistorySize;
         this.clearCache = clearCache;
         this.loadCacheSize = loadCacheSize;
+        this.applyThoughtDisplay = applyThoughtDisplay;
         this.applyChatFont = applyChatFont;
         this.checkUpdates = checkUpdates;
         this.showNotice = showNotice;
@@ -312,6 +314,9 @@ final class SettingsPage extends FrameLayout {
                 AppLanguage.text("外观"), APPEARANCES[appearance], () -> showChoice(AppLanguage.text("外观"), APPEARANCES, appearance, appearanceChanged));
         row(app, R.drawable.settings_font_size, AppLanguage.text("字体大小"), ChatFontSize.read(getContext()).summary(),
                 () -> open(Page.FONT_SIZE));
+        TextView thoughtSummary = summary(AppLanguage.text(ThoughtDisplay.read(preferences).label));
+        row(app, R.drawable.ds_think, AppLanguage.text("思考过程"), thoughtSummary,
+                () -> showThoughtChoice(thoughtSummary));
         row(app, R.drawable.settings_personalization, AppLanguage.text("个性化"), AppLanguage.text(personalization.label),
                 () -> showChoice(AppLanguage.text("个性化"), PERSONALIZATION_LABELS, personalization.ordinal(),
                         index -> personalizationChanged.accept(PERSONALIZATIONS[index])));
@@ -566,6 +571,17 @@ final class SettingsPage extends FrameLayout {
         if (key) dialog.setOnDismissListener(ignored -> input.setText(""));
         input.requestFocus();
         showCardDialog(dialog, body, true);
+    }
+
+    private void showThoughtChoice(TextView summary) {
+        ThoughtDisplay[] modes = ThoughtDisplay.values();
+        String[] labels = Arrays.stream(modes).map(mode -> mode.label).toArray(String[]::new);
+        showChoice(AppLanguage.text("思考过程"), labels, ThoughtDisplay.read(preferences).ordinal(), index -> {
+            ThoughtDisplay selected = modes[index];
+            selected.save(preferences);
+            summary.setText(AppLanguage.text(selected.label));
+            applyThoughtDisplay.accept(selected);
+        });
     }
 
     private void showLanguageChoice() {

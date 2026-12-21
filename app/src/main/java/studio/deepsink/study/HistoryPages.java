@@ -29,27 +29,61 @@ final class HistoryPages extends AbstractList<Message> implements RandomAccess {
     private int cached;
     private final Source source;
 
-    private static final class Source {
+    static final class Source {
         // Read-only mappings keep snapshots valid after an atomic replacement unlinks the old file.
         static final int WINDOW = 32 << 20;
         final ArrayList<ByteBuffer> blocks = new ArrayList<>();
+        final long size;
         Source(FileChannel input) throws IOException {
-            long n=input.size();
-            for (long at=0; at<n; at+=WINDOW)
-                blocks.add(input.map(FileChannel.MapMode.READ_ONLY,at,Math.min(WINDOW,n-at)));
+            size=input.size();
+            for (long at=0; at<size; at+=WINDOW)
+                blocks.add(input.map(FileChannel.MapMode.READ_ONLY,at,Math.min(WINDOW,size-at)));
         }
-        String json(long start,int count) {
-            byte[] data=new byte[count];
-            int used=0;
-            while (used<count) {
-                ByteBuffer buf=blocks.get((int)(start/WINDOW)).duplicate();
-                buf.position((int)(start%WINDOW));
-                int take=Math.min(buf.remaining(),count-used);
-                buf.get(data,used,take);
-                used+=take;
-                start+=take;
+        // Use the same JSON parser for a single message and a whole session.
+        // Stream large mapped spans through a bounded decoder, including UTF-8
+        // characters split across two map windows.
+        Reader reader(long start, int count, boolean message) throws IOException {
+            if (count <= 0 || start < 0 || start > size-count) throw new IOException("Invalid message span");
+            String prefix = message ? "[" : "";
+            String suffix = message ? "]" : "[]}";
+            var span = new InputStream() {
+                long at = start;
+                int left = count;
+                ByteBuffer block;
+                private ByteBuffer current() {
+                    if (block == null || !block.hasRemaining()) {
+                        block = blocks.get((int)(at/WINDOW)).duplicate();
+                        block.position((int)(at%WINDOW));
+                    }
+                    return block;
+                }
+                @Override public int read() {
+                    if (left == 0) return -1;
+                    int value = current().get() & 255;
+                    at++;
+                    left--;
+                    return value;
+                }
+                @Override public int read(byte[] data,int off,int length) {
+                    if (length == 0) return 0;
+                    if (left == 0) return -1;
+                    int take = Math.min(Math.min(left,length),current().remaining());
+                    block.get(data,off,take);
+                    at += take;
+                    left -= take;
+                    return take;
+                }
+            };
+            // Avoid allocating a decoder buffer per short chat message.
+            if (count <= 8192) {
+                byte[] bytes = new byte[count];
+                for (int n=0;n<count;) n+=span.read(bytes,n,count-n);
+                return new StringReader(prefix + new String(bytes,StandardCharsets.UTF_8) + suffix);
             }
-            return new String(data,StandardCharsets.UTF_8);
+            InputStream input = new SequenceInputStream(Collections.enumeration(Arrays.asList(
+                    new ByteArrayInputStream(prefix.getBytes(StandardCharsets.US_ASCII)),span,
+                    new ByteArrayInputStream(suffix.getBytes(StandardCharsets.US_ASCII)))));
+            return new InputStreamReader(input,StandardCharsets.UTF_8);
         }
     }
     private HistoryPages(Source source) { this.source=source; }
@@ -146,18 +180,19 @@ final class HistoryPages extends AbstractList<Message> implements RandomAccess {
              SQLiteDatabase db=SQLiteDatabase.openDatabase(index(file).getPath(),null,SQLiteDatabase.OPEN_READONLY);
              var cursor=db.rawQuery("SELECT seq,at,bytes FROM spans ORDER BY seq",null)) {
             Source source=new Source(input.getChannel());
-            if (!cursor.moveToFirst() || cursor.getInt(0)!=0 || cursor.getLong(1)!=file.length())
+            if (!cursor.moveToFirst() || cursor.getInt(0)!=0 || cursor.getLong(1)!=source.size)
                 throw new IOException("Invalid page index");
             ChatStore.Session session;
-            try (JsonReader reader=new JsonReader(new StringReader(source.json(0,cursor.getInt(2))+"[]}"))) {
+            try (JsonReader reader=new JsonReader(source.reader(0,cursor.getInt(2),false))) {
                 session=ChatStore.readRecord(reader);
             }
             if (!session.id.equals(id)) throw new IOException("Invalid chat id");
             HistoryPages pages=new HistoryPages(source);
             while (cursor.moveToNext()) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
                 long start=cursor.getLong(1);
                 int length=cursor.getInt(2);
-                if (cursor.getInt(0)!=pages.rows.size()+1 || length<=0 || start<0 || start+length>file.length())
+                if (cursor.getInt(0)!=pages.rows.size()+1 || length<=0 || start<0 || start>source.size-length)
                     throw new IOException("Invalid message span");
                 pages.rows.add(new Slot(start,length));
             }
@@ -189,7 +224,7 @@ final class HistoryPages extends AbstractList<Message> implements RandomAccess {
     private Message load(Slot slot) {
         Message m=slot.peek();
         if (m!=null) return m;
-        try (JsonReader r=new JsonReader(new StringReader("["+source.json(slot.start,slot.length)+"]"))) {
+        try (JsonReader r=new JsonReader(source.reader(slot.start,slot.length,true))) {
             m=ChatStore.readLine(r,0).get(0);
         } catch (Exception bad) { throw new IllegalStateException("Unreadable history page",bad); }
         return remember(slot,m);

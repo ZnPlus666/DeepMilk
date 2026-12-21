@@ -135,3 +135,20 @@ button.deepmilk-selection-handle {
   --handle-y: -1;
 }
 .deepmilk-selection[data-dragging] button { pointer-events: none; }
+
+/* Keep Web documents on the same type scale as NativeReplyText. */
+#root {
+  --dsw-font-markdown-base: 16px/26px var(--dsw-font-family);
+  --dsw-font-markdown-base-strong: 600 16px/26px var(--dsw-font-family);
+  --dsw-font-markdown-small: 14px/24px var(--dsw-font-family);
+  --dsw-font-markdown-small-strong: 600 14px/24px var(--dsw-font-family);
+  --dsw-font-markdown-h1: 700 24px/34px var(--dsw-font-family);
+  --dsw-font-markdown-h2: 700 22px/32px var(--dsw-font-family);
+  --dsw-font-markdown-h3: 700 20px/30px var(--dsw-font-family);
+  --dsw-font-markdown-h4: 600 18px/28px var(--dsw-font-family);
+}
+#root:not(.ds-think-content) .ds-markdown :is(h5,h6) { line-height: 28px }
+#root:not(.ds-think-content) .ds-markdown li::marker { line-height: 26px }
+#root .ds-markdown > :is(h1,h2,h3) { margin: 20px 0 12px }
+#root .ds-markdown > :is(h4,h5,h6,.ds-markdown-paragraph) { margin: 12px 0 }
+#root.ds-think-content .ds-markdown > :is(h1,h2,h3,h4,h5,h6,.ds-markdown-paragraph) { margin: 10px 0 }

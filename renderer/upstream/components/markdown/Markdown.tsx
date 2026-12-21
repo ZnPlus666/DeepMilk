@@ -1,15 +1,14 @@
 import { memo, useContext, useMemo } from 'react'
 import type { Source } from '../../services/chat/view.js'
-import { toMdAst } from '../../services/markdown/parse.js'
+import { createStreamParser } from '../../services/markdown/stream.js'
 import { RenderCacheContext } from '../../services/markdown/renderCache.js'
 import { useScrollToBottom } from '../messages/scrollContext.js'
 import { MarkdownAstRenderer } from './MarkdownAstRenderer.js'
-import { useThrottleMarkdownRender } from './useThrottleMarkdownRender.js'
 import './markdown.css'
 import './highlight.css'
 
 /**
- * 渲染链路：节流 → 解析 AST → 渲染。
+ * 原生宿主已经合并流式更新。正文和高度回执使用同一版本。
  * 传入 sources 时把正文里的 [citation:N] 渲染为角标。
  */
 export const Markdown = memo(function Markdown({
@@ -29,14 +28,14 @@ export const Markdown = memo(function Markdown({
 }) {
   const scrollToBottom = useScrollToBottom()
   const cache = useContext(RenderCacheContext)
-  const throttledMarkdown = useThrottleMarkdownRender(content, loading)
+  const parse = useMemo(() => createStreamParser(), [cacheKey])
   const ast = useMemo(() => {
     if (cache?.ast) return cache.ast
-    if (!throttledMarkdown) return null
-    const parsed = toMdAst(throttledMarkdown, { sources, disableLink })
+    if (!content) return null
+    const parsed = parse(content, { sources, disableLink })
     if (cache) cache.ast = parsed
     return parsed
-  }, [cache, throttledMarkdown, sources, disableLink])
+  }, [cache, content, sources, disableLink, parse])
   return ast ? (
     <MarkdownAstRenderer
       key={cacheKey}

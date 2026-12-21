@@ -12,8 +12,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -41,6 +39,7 @@ final class ReplyRenderCache {
     private final ExecutorService disk = Executors.newSingleThreadExecutor();
     private volatile int generation;
     private String version;
+    private final RenderCacheIndex index = new RenderCacheIndex(MAX_FILES, MAX_TOTAL);
 
     private ReplyRenderCache(Context context) {
         assets = context.getAssets();
@@ -55,13 +54,14 @@ final class ReplyRenderCache {
             String serialized = null;
             try {
                 if (requestedGeneration == generation && !version().isEmpty()) {
-                    String name = version + "-" + ReplyLayoutCache.fingerprint(key) + ".json";
+                    String name = version + "-" + key.fingerprint() + ".json";
                     File file = new File(directory, name);
                     entry = new Entry(file, requestedGeneration);
-                    if (file.length() <= MAX_ENTRY) {
+                    if (file.isFile() && file.length() <= MAX_ENTRY) {
                         try (var input = new AtomicFile(file).openRead()) {
                             serialized = readText(input, MAX_ENTRY);
                             file.setLastModified(System.currentTimeMillis());
+                            index.touched(file);
                         }
                     }
                 }
@@ -86,7 +86,8 @@ final class ReplyRenderCache {
                 stream = file.startWrite();
                 stream.write(contents);
                 file.finishWrite(stream);
-                prune();
+                stream = null;
+                index.written(entry.file);
             } catch (IOException | SecurityException unavailable) {
                 if (stream != null) file.failWrite(stream);
             }
@@ -97,6 +98,7 @@ final class ReplyRenderCache {
         generation++;
         return CompletableFuture.supplyAsync(() -> {
             try {
+                index.reset();
                 return CacheDirectory.clear(root);
             } catch (IOException | SecurityException unavailable) {
                 return false;
@@ -122,23 +124,5 @@ final class ReplyRenderCache {
             buffer.write(chunk, 0, count);
         }
         return new String(buffer.toByteArray(), StandardCharsets.UTF_8);
-    }
-
-    private void prune() {
-        File[] files = directory.listFiles((dir, name) -> name.endsWith(".json"));
-        if (files == null) return;
-        long bytes = 0;
-        for (File file : files) bytes += file.length();
-        if (files.length <= MAX_FILES && bytes <= MAX_TOTAL) return;
-        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
-        int count = files.length;
-        for (File file : files) {
-            if (count <= MAX_FILES && bytes <= MAX_TOTAL) break;
-            long size = file.length();
-            if (file.delete()) {
-                count--;
-                bytes -= size;
-            }
-        }
     }
 }

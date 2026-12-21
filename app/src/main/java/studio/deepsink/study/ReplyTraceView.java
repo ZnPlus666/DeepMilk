@@ -35,6 +35,7 @@ final class ReplyTraceView extends LinearLayout {
     private final Consumer<String> openUrl;
     private final ChatMarkdown markdown;
     private final boolean milkWording;
+    private ThoughtDisplay thoughtDisplay;
     private final LinearLayout header;
     private final TextView title;
     private final ImageView arrow;
@@ -45,11 +46,12 @@ final class ReplyTraceView extends LinearLayout {
     private boolean live;
     private boolean thinking;
     private boolean expanded = true;
+    private boolean deferredSteps;
     private boolean answerStarted;
     private ReplyTimeline.Step activeThought;
     private final Runnable cycleQueries = new Runnable() {
         @Override public void run() {
-            if (!live || !isAttachedToWindow()) return;
+            if (!live || !expanded || !isAttachedToWindow()) return;
             for (ReplyTimeline.Step step : timeline.steps) {
                 if (step.action.equals("search") && step.isPending()) renderTool(step, true);
             }
@@ -58,12 +60,13 @@ final class ReplyTraceView extends LinearLayout {
     };
 
     ReplyTraceView(Context context, Consumer<List<ReplySources.Source>> openSources, Consumer<String> openUrl,
-                   ChatMarkdown markdown, boolean milkWording) {
+                   ChatMarkdown markdown, boolean milkWording, ThoughtDisplay thoughtDisplay) {
         super(context);
         this.openSources = openSources;
         this.openUrl = openUrl;
         this.markdown = markdown;
         this.milkWording = milkWording;
+        this.thoughtDisplay = thoughtDisplay;
         skin = colors(context);
         setOrientation(VERTICAL);
         header = new LinearLayout(context);
@@ -136,18 +139,27 @@ final class ReplyTraceView extends LinearLayout {
         live = thinking = false;
         expanded = true;
         answerStarted = false;
+        deferredSteps = false;
         activeThought = null;
         arrow.animate().cancel();
         arrow.setRotation(90);
+        title.setText("");
         setBody(true);
         setVisibility(GONE);
+    }
+
+    void setThoughtDisplay(ThoughtDisplay mode) {
+        thoughtDisplay = mode;
+        if (thinking) setExpanded(mode.initiallyExpanded(true,answerStarted),false);
     }
 
     void begin(boolean requestThinking, String previousReasoning, String previousCalls) {
         reset();
         live = true;
         thinking = requestThinking || !previousReasoning.isEmpty();
-        restore(previousReasoning, previousCalls);
+        setExpanded(thoughtDisplay.initiallyExpanded(thinking,false),false);
+        timeline.restore(previousReasoning, previousCalls);
+        renderSteps();
         updateHeader(false, false, 0);
         scheduleQueryCycle();
     }
@@ -156,9 +168,14 @@ final class ReplyTraceView extends LinearLayout {
 
     void showReasoning(String delta) {
         if (delta.isEmpty()) return;
-        thinking = true;
+        // Some endpoints stream reasoning even when the thinking switch was off.
+        if (!thinking) {
+            thinking = true;
+            setExpanded(thoughtDisplay.initiallyExpanded(true,false),false);
+        }
         activeThought = timeline.appendThought(delta);
-        renderThought(activeThought);
+        if (expanded) renderThought(activeThought);
+        else deferredSteps = true;
         updateHeader(false, false, 0);
     }
 
@@ -170,7 +187,7 @@ final class ReplyTraceView extends LinearLayout {
         }
         ReplyTimeline.Step step = timeline.updateCall(event.optJSONObject("call"));
         if (step == null) return;
-        renderTool(step, false);
+        if (!deferredSteps) renderTool(step, false);
         updateHeader(false, false, 0);
     }
 
@@ -179,21 +196,26 @@ final class ReplyTraceView extends LinearLayout {
         live = false;
         activeThought = null;
         removeCallbacks(cycleQueries);
-        thinking |= !reasoning.isEmpty();
-        if (timeline.steps.isEmpty()) restore(reasoning, calls);
-        for (ReplyTimeline.Step step : timeline.steps) {
-            if (!step.isThinking()) renderTool(step, false);
-            else renderThought(step);
+        if (!thinking && !reasoning.isEmpty()) {
+            thinking = true;
+            setExpanded(thoughtDisplay.initiallyExpanded(true,hasAnswer),false);
         }
-        if (thinking && hasAnswer && !answerStarted) {
-            answerStarted = true;
-            setExpanded(false, wasLive);
-        }
+        if (timeline.steps.isEmpty()) {
+            timeline.restore(reasoning, calls);
+            renderSteps();
+        } else if (wasLive) renderSteps();
+        if (thinking && thoughtDisplay.collapseOnAnswer(hasAnswer,answerStarted))
+            setExpanded(false,wasLive);
+        answerStarted |= hasAnswer;
         updateHeader(hasAnswer, stopped, elapsed);
     }
 
-    private void restore(String reasoning, String calls) {
-        timeline.restore(reasoning, calls);
+    private void renderSteps() {
+        // Keep the model up to date while collapsed. Build the hidden text on demand.
+        if (!expanded && timeline.steps.stream().anyMatch(ReplyTimeline.Step::isThinking)) {
+            deferredSteps = true;
+            return;
+        }
         for (ReplyTimeline.Step step : timeline.steps) {
             if (step.isThinking()) renderThought(step);
             else renderTool(step, false);
@@ -206,7 +228,7 @@ final class ReplyTraceView extends LinearLayout {
 
     private void updateHeader(boolean hasAnswer, boolean stopped, long elapsed) {
         ReplyTimeline.Step last = timeline.last();
-        boolean hasRows = rows.values().stream().anyMatch(row -> row.getVisibility() == VISIBLE);
+        boolean hasRows = deferredSteps || rows.values().stream().anyMatch(row -> row.getVisibility() == VISIBLE);
         setVisibility(hasRows || (thinking && live) ? VISIBLE : GONE);
         header.setVisibility(thinking ? VISIBLE : GONE);
         if (!thinking) return;
@@ -219,9 +241,11 @@ final class ReplyTraceView extends LinearLayout {
             case "read_link" -> AppLanguage.text("正在阅读链接");
             default -> AppLanguage.text("正在浏览网页");
         };
-        title.setText(label);
+        if (!label.contentEquals(title.getText())) {
+            title.setText(label);
+            header.setContentDescription(label + (expanded ? AppLanguage.text("，收起") : AppLanguage.text("，展开")));
+        }
         title.invalidate();
-        header.setContentDescription(label + (expanded ? AppLanguage.text("，收起") : AppLanguage.text("，展开")));
     }
 
     private void renderThought(ReplyTimeline.Step step) {
@@ -394,10 +418,15 @@ final class ReplyTraceView extends LinearLayout {
 
     private void setExpanded(boolean open, boolean animate) {
         if (expanded == open) return;
+        expanded = open;
+        scheduleQueryCycle();
+        if (open && deferredSteps) {
+            deferredSteps = false;
+            renderSteps();
+        }
         int height = body.getLayoutParams().height;
         int start = body.getVisibility() != VISIBLE ? 0 : height >= 0 ? height : body.getHeight();
         cancelExpansion();
-        expanded = open;
         header.setContentDescription(title.getText() + (open ? AppLanguage.text("，收起") : AppLanguage.text("，展开")));
         float rotation = open ? 90 : 0;
         arrow.animate().cancel();
@@ -448,7 +477,7 @@ final class ReplyTraceView extends LinearLayout {
 
     private void scheduleQueryCycle() {
         removeCallbacks(cycleQueries);
-        if (live && isAttachedToWindow()) postDelayed(cycleQueries, 2000);
+        if (live && expanded && isAttachedToWindow()) postDelayed(cycleQueries, 2000);
     }
 
     @Override protected void onAttachedToWindow() {

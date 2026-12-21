@@ -195,6 +195,8 @@ final class HistoryDrawer extends FrameLayout {
                 || x < 0 || y < 0 || x >= view.getWidth() || y >= view.getHeight()) return 0;
         // Reserve the whole horizontal strip, including drags at either scroll boundary.
         if (view instanceof HorizontalScrollView) return HORIZONTAL_CONTENT;
+        if (view instanceof ChatMessageText text && text.inNativeHandle(x,y)) return SELECTION_HANDLE;
+        if (view instanceof ChatMessageText text && text.nativeHorizontal(y)) return HORIZONTAL_CONTENT;
         if (view instanceof ChatRichText rich) {
             if (rich.isInSelectionHandle(x, y)) return SELECTION_HANDLE;
             return rich.isInHorizontalRegion(x, y) ? HORIZONTAL_CONTENT : 0;

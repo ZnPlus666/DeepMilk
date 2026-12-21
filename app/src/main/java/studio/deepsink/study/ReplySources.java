@@ -11,7 +11,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.StringJoiner;
-import java.util.TreeMap;
 import java.util.TreeSet;
 
 final class ReplySources {
@@ -53,26 +52,47 @@ final class ReplySources {
 
     String mark(String text) {
         if (marks.isEmpty()) return text;
-        StringBuilder output = new StringBuilder(text);
-        int length = text.codePointCount(0, text.length());
-        TreeMap<Integer, Set<Integer>> positions = new TreeMap<>(Comparator.reverseOrder());
+        // Wire offsets count Unicode code points. Walk forward once, moving
+        // each marker before trailing whitespace and grouping equal positions.
+        marks.sort(Comparator.comparingInt(Mark::offset));
+        StringBuilder output = new StringBuilder(text.length());
+        int point = 0, cursor = 0, trimmed = 0, copied = 0, group = -1;
+        Set<Integer> numbers = new TreeSet<>();
         for (Mark mark : marks) {
-            if (mark.offset() > length) continue;
-            int position = text.offsetByCodePoints(0, mark.offset());
-            while (position > 0 && Character.isWhitespace(text.charAt(position - 1))) position--;
-            positions.computeIfAbsent(position, key -> new TreeSet<>()).add(mark.number());
-        }
-        for (var group : positions.entrySet()) {
-            StringJoiner label = new StringJoiner("\u2009", " [", "]");
-            StringJoiner target = new StringJoiner(",", "(deepsink-source:", ")");
-            for (int number : group.getValue()) {
-                String value = Integer.toString(number);
-                label.add(value);
-                target.add(value);
+            if (mark.offset() > point) {
+                int previous = cursor;
+                try {
+                    cursor = text.offsetByCodePoints(cursor, mark.offset() - point);
+                } catch (IndexOutOfBoundsException pastEnd) {
+                    break; // Remaining marks are sorted beyond the end as well.
+                }
+                point = mark.offset();
+                int edge = cursor;
+                while (edge > previous && Character.isWhitespace(text.charAt(edge - 1))) edge--;
+                if (edge > previous) trimmed = edge;
             }
-            output.insert(group.getKey(), label.toString() + target);
+            if (trimmed != group) {
+                if (!numbers.isEmpty()) appendMark(output, numbers);
+                output.append(text, copied, trimmed);
+                copied = group = trimmed;
+                numbers.clear();
+            }
+            numbers.add(mark.number());
         }
-        return output.toString();
+        if (group < 0) return text;
+        appendMark(output, numbers);
+        return output.append(text, copied, text.length()).toString();
+    }
+
+    private static void appendMark(StringBuilder output, Set<Integer> numbers) {
+        StringJoiner label = new StringJoiner("\u2009", " [", "]");
+        StringJoiner target = new StringJoiner(",", "(deepsink-source:", ")");
+        for (int number : numbers) {
+            String value = Integer.toString(number);
+            label.add(value);
+            target.add(value);
+        }
+        output.append(label).append(target);
     }
 
     static String merge(String previous, String next, int offset) {
@@ -98,7 +118,8 @@ final class ReplySources {
         try {
             URI uri = URI.create(url);
             if (uri.getHost() == null || !("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))) return null;
-            host = uri.getHost().replaceFirst("^www\\.", "");
+            host = uri.getHost();
+            if (host.startsWith("www.")) host = host.substring(4);
         } catch (IllegalArgumentException invalidUrl) { return null; }
         Source existing = sources.get(url);
         String title = field(item, "title");

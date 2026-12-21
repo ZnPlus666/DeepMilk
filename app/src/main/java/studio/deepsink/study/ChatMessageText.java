@@ -30,7 +30,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 final class ChatMessageText extends TextView {
-    private static final long RICH_REVEAL_TIMEOUT_MS = 1000;
+    private static final long RICH_REVEAL_TIMEOUT_MS = 300;
     private boolean selecting;
     private boolean selectionRequested;
     private Runnable onSelectionCopied;
@@ -47,11 +47,135 @@ final class ChatMessageText extends TextView {
     private Runnable richMenu;
     private boolean updatingRich;
     private boolean richPlaceholder;
+    private boolean nativeText;
+    private NativeReplyLayout nativeLayout;
+    private Runnable nativeAnchor;
+
+    NativeReplyLayout content() { return nativeLayout; }
+
+    void beforeNativeResize() {
+        if (nativeAnchor != null && isLaidOut()) nativeAnchor.run();
+    }
+
+    void artworkReady() {
+        if (nativeLayout == null) return;
+        nativeLayout.artworkChanged();
+        requestLayout();
+        invalidate();
+    }
+
+    void copiedCode() {
+        if (onSelectionCopied != null) onSelectionCopied.run();
+    }
+
+    boolean nativeHorizontal(float y) {
+        return nativeLayout != null && nativeLayout.horizontal(y);
+    }
+
+    @Override public void onInitializeAccessibilityNodeInfo(android.view.accessibility.AccessibilityNodeInfo info) {
+        super.onInitializeAccessibilityNodeInfo(info);
+        if (nativeLayout != null) info.setText(nativeLayout.text());
+    }
+    private boolean wasSelectable;
+    private int previousColor;
+    private float previousSpacing;
+    private NativeReplySelection selection;
+    private Runnable afterSelection;
+    private String transitioningToWeb;
+
     private boolean plainFallback;
-    private final Runnable revealPendingText = this::revealPlainFallback;
+    private boolean awaitingFrame;
+    private final Runnable revealPendingText = () -> {
+        awaitingFrame = false;
+        if (isShown() && getLocalVisibleRect(new Rect())) revealPlainFallback();
+    };
     private Integer placeholderHeight;
     private int richTouchTop, richTouchBottom;
     private float chatFontSp = 16;
+
+    boolean showingNative() { return nativeText; }
+
+    void displayNative(NativeMarkdown.Document document, boolean thought, Consumer<String> open,
+                       ReplyArtwork artwork, Runnable beforeResize, boolean streaming) {
+        NativeReplyText renderer = new NativeReplyText(this, thought, open, artwork);
+        pendingVersionAnchor = null;
+        transitioningToWeb = null;
+        if (richText != null) releaseRich(false);
+        if (richPlaceholder) clearRichPlaceholder();
+        if (!nativeText) {
+            previousSpacing = getLineSpacingExtra();
+            previousColor = getCurrentTextColor();
+            wasSelectable = isTextSelectable();
+            if (wasSelectable) {
+                setTextIsSelectable(false);
+                setLongClickable(richMenu != null);
+            }
+            setGravity(Gravity.TOP | Gravity.START);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            setLineSpacing(0, 1);
+            super.setText("", BufferType.NORMAL);
+            nativeText = true;
+        }
+        setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, renderer.bodySize());
+        setTextColor(renderer.color());
+        nativeAnchor = beforeResize;
+        if (nativeLayout == null || !nativeLayout.matches(renderer, thought))
+            nativeLayout = new NativeReplyLayout(this, renderer, artwork, thought);
+        nativeLayout.set(document, streaming);
+        requestLayout();
+        invalidate();
+    }
+
+    void endNativeDisplay() {
+        if (!nativeText) return;
+        closeNativeSelection(false);
+        nativeText = false;
+        nativeLayout = null;
+        nativeAnchor = null;
+        transitioningToWeb = null;
+        setLineSpacing(previousSpacing, 1);
+        ChatFontSize.applySaved(this, chatFontSp);
+        // A waiting indicator or another branch may have changed the color already.
+        if (richMenu == null) setTextColor(previousColor);
+        if (wasSelectable) {
+            updatingRich = true;
+            try { setTextIsSelectable(true); } finally { updatingRich = false; }
+        }
+    }
+
+    private void finishTransition() {
+        if (transitioningToWeb == null) return;
+        String raw = transitioningToWeb;
+        endNativeDisplay();
+        setRichSource(raw);
+    }
+
+    boolean nativeSelecting() { return selection != null; }
+
+    void afterSelection(Runnable update) { afterSelection = update; }
+
+    boolean inNativeHandle(float x, float y) {
+        return selection != null && selection.hit(x, y);
+    }
+
+    void selectionViewportTouch(boolean active) {
+        if (selection != null) selection.viewportTouch(active);
+    }
+
+    void closeNativeSelection(boolean resume) {
+        if (selection == null) return;
+        NativeReplySelection current = selection;
+        selection = null;
+        current.close();
+        Runnable pending = afterSelection;
+        afterSelection = null;
+        if (resume && pending != null && isAttachedToWindow()) pending.run();
+    }
+
+    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        super.onLayout(changed,l,t,r,b);
+        if (selection != null) selection.refresh();
+    }
 
     ChatMessageText(Context context) {
         super(context);
@@ -94,31 +218,37 @@ final class ChatMessageText extends TextView {
         return handled;
     }
 
-    void onMenu(Runnable open, boolean userMessage) {
-        richMenu = open;
-        boolean explicitFeedback = userMessage && Build.VERSION.SDK_INT >= 35;
-        setOnLongClickListener(new OnLongClickListener() {
-            @Override public boolean onLongClick(View view) {
-                if (selecting || hasSelection() || waiting || length() == 0) return false;
-                touchedLink = null;
-                if (explicitFeedback) {
-                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                    open.run();
-                } else if (userMessage) {
-                    // Let the framework vibrate before the popup takes focus.
-                    view.post(() -> {
-                        if (view.isAttachedToWindow()) open.run();
-                    });
-                } else {
-                    open.run();
-                }
-                return true;
-            }
+    private View userFeedbackHost;
 
-            @Override public boolean onLongClickUseDefaultHapticFeedback(View view) {
-                return !explicitFeedback;
+    void onMenu(Runnable open, View feedbackHost) {
+        richMenu = open;
+        userFeedbackHost = feedbackHost;
+        setOnLongClickListener(view -> {
+            if (selecting || hasSelection() || waiting
+                    || (nativeLayout == null ? length() : nativeLayout.length()) == 0) return false;
+            touchedLink = null;
+            if (feedbackHost != null) {
+                // Trigger on the chat page while its window still has focus.
+                if (!feedbackHost.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS))
+                    feedbackHost.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                view.post(() -> {
+                    if (view.isAttachedToWindow() && richMenu == open) open.run();
+                });
+            } else {
+                open.run();
             }
+            return true;
         });
+    }
+
+    @Override public boolean performLongClick() {
+        // Only the page should vibrate for a sent message. Keep TextView's normal
+        // selection and accessibility handling, including the synthetic selection press.
+        if (userFeedbackHost == null || selecting || hasSelection() || !isHapticFeedbackEnabled())
+            return super.performLongClick();
+        setHapticFeedbackEnabled(false);
+        try { return super.performLongClick(); }
+        finally { setHapticFeedbackEnabled(true); }
     }
 
     void waiting(boolean show) {
@@ -131,7 +261,9 @@ final class ChatMessageText extends TextView {
 
     @Override protected void onDraw(Canvas canvas) {
         if (!waiting) {
-            if (!richPlaceholder || plainFallback) super.onDraw(canvas);
+            if (nativeLayout != null) nativeLayout.draw(canvas);
+            else if (!richPlaceholder || plainFallback) super.onDraw(canvas);
+            if (selection != null) selection.draw(canvas);
             return;
         }
         float density = getResources().getDisplayMetrics().density;
@@ -164,6 +296,12 @@ final class ChatMessageText extends TextView {
     }
 
     void selectText() {
+        if (nativeLayout != null && transitioningToWeb == null && nativeLayout.length() > 0) {
+            closeNativeSelection(false);
+            selection = new NativeReplySelection(this, onSelectionCopied);
+            selection.start(touchX,touchY);
+            return;
+        }
         if (renderAnchor() instanceof ChatRichText) {
             richText.selectText();
             return;
@@ -223,6 +361,8 @@ final class ChatMessageText extends TextView {
     }
 
     int touchedLineEdge(boolean bottom) {
+        if (nativeLayout != null && nativeLayout.length() > 0)
+            return nativeLayout.touchedLine(touchX,touchY,bottom);
         if (renderAnchor() instanceof ChatRichText) {
             return bottom ? richTouchBottom : richTouchTop;
         }
@@ -239,16 +379,24 @@ final class ChatMessageText extends TextView {
             richPlaceholder = true;
             setGravity(Gravity.TOP | Gravity.START);
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-            // Streaming updates must share the initial deadline so the placeholder cannot stay blank.
-            postDelayed(revealPendingText, RICH_REVEAL_TIMEOUT_MS);
         }
         placeholderHeight = cachedHeight;
+        if (nativeText) transitioningToWeb = raw;
         if (!raw.contentEquals(getText())) setRichSource(raw);
         if (geometryChanged) requestLayout();
     }
 
+    // Start once on entering the viewport, never restart per token.
+    void awaitRichFrame() {
+        if (!richPlaceholder || plainFallback || awaitingFrame) return;
+        awaitingFrame = true;
+        postDelayed(revealPendingText, nativeText ? 1200 : RICH_REVEAL_TIMEOUT_MS);
+    }
+
     private void revealPlainFallback() {
         if (!richPlaceholder || plainFallback) return;
+        finishTransition();
+        awaitingFrame = false;
         removeCallbacks(revealPendingText);
         plainFallback = true;
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
@@ -257,6 +405,7 @@ final class ChatMessageText extends TextView {
     }
 
     private void clearRichPlaceholder() {
+        awaitingFrame = false;
         removeCallbacks(revealPendingText);
         richPlaceholder = false;
         plainFallback = false;
@@ -283,6 +432,7 @@ final class ChatMessageText extends TextView {
 
     void richRendererGone(ChatRichText document) {
         if (richText != document) return;
+        finishTransition();
         clearRichPlaceholder();
         richText = null;
         releaseDocument = null;
@@ -344,12 +494,17 @@ final class ChatMessageText extends TextView {
     }
 
     private void setRichSource(String raw) {
+        if (nativeText && richPlaceholder) {
+            transitioningToWeb = raw;
+            return;
+        }
         updatingRich = true;
         try { setText(raw); } finally { updatingRich = false; }
     }
 
     void revealRich() {
         if (!richPlaceholder) return;
+        finishTransition();
         clearRichPlaceholder();
         richText.setAlpha(1);
         richText.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
@@ -362,6 +517,7 @@ final class ChatMessageText extends TextView {
     }
 
     void preserveRichAnchor(Runnable action) {
+        closeNativeSelection(false);
         if (richText != null && richText.reusableKey() != null) releaseRich(false);
         if (richText == null) pendingVersionAnchor = action;
         else richText.preserveAnchor(action);
@@ -374,7 +530,10 @@ final class ChatMessageText extends TextView {
     }
 
     @Override public void setText(CharSequence value, BufferType type) {
-        if (!updatingRich) pendingVersionAnchor = null;
+        if (!updatingRich) {
+            pendingVersionAnchor = null;
+            endNativeDisplay();
+        }
         if (!updatingRich && (richPlaceholder || richText != null)) {
             clearRichPlaceholder();
             if (richText != null) richText.showPlainText();
@@ -384,19 +543,26 @@ final class ChatMessageText extends TextView {
     }
 
     @Override protected void onMeasure(int width, int height) {
+        if (nativeLayout != null) {
+            int w = MeasureSpec.getSize(width);
+            int h = nativeLayout.measure(Math.max(1,w-getPaddingLeft()-getPaddingRight()));
+            setMeasuredDimension(w,resolveSize(h+getPaddingTop()+getPaddingBottom(),height));
+            return;
+        }
         if (!richPlaceholder && richText != null && richText.getVisibility() == VISIBLE) {
             setMeasuredDimension(MeasureSpec.getSize(width), 0);
             return;
         }
-        if (richPlaceholder && placeholderHeight != null && !plainFallback) {
-            super.onMeasure(width, MeasureSpec.makeMeasureSpec(placeholderHeight, MeasureSpec.EXACTLY));
+        if (richPlaceholder && !nativeText && placeholderHeight != null) {
+            // A temporary raw-text layout must not expand a measured reply and then shrink it again.
+            if (!plainFallback && MeasureSpec.getMode(width) == MeasureSpec.EXACTLY) {
+                setMeasuredDimension(MeasureSpec.getSize(width), placeholderHeight);
+            } else {
+                super.onMeasure(width, MeasureSpec.makeMeasureSpec(placeholderHeight, MeasureSpec.EXACTLY));
+            }
             return;
         }
         super.onMeasure(width, height);
-        if (richPlaceholder && placeholderHeight != null && getMeasuredHeight() < placeholderHeight) {
-            setMeasuredDimension(getMeasuredWidthAndState(), resolveSizeAndState(placeholderHeight, height,
-                    getMeasuredHeightAndState() & MEASURED_STATE_MASK));
-        }
     }
 
     void disposeRichText() {
@@ -419,6 +585,7 @@ final class ChatMessageText extends TextView {
     }
 
     @Override protected void onDetachedFromWindow() {
+        closeNativeSelection(false);
         clearRichPlaceholder();
         pendingVersionAnchor = null;
         releaseRich(true);
@@ -426,6 +593,16 @@ final class ChatMessageText extends TextView {
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
+        if (selection != null && selection.touch(event)) return true;
+        if (selection == null && nativeLayout != null && nativeLayout.touch(event)) {
+            touchedLink = null;
+            setPressed(false);
+            return true;
+        }
+        if (selection != null && event.getActionMasked() == MotionEvent.ACTION_UP) {
+            touchedLink = null;
+            closeNativeSelection(true);
+        }
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
             touchX = event.getX();
             touchY = event.getY();
@@ -447,10 +624,11 @@ final class ChatMessageText extends TextView {
                 return true;
             }
         }
-        return handled;
+        return handled || nativeHorizontal(event.getY());
     }
 
     private ClickableSpan linkAt(float x, float y) {
+        if (nativeLayout != null) return nativeLayout.link(x,y);
         if (!(getText() instanceof Spanned spans) || getLayout() == null) return null;
         float top = y - getTotalPaddingTop() + getScrollY();
         float left = x - getTotalPaddingLeft() + getScrollX();

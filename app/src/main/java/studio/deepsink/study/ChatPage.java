@@ -96,6 +96,7 @@ final class ChatPage extends FrameLayout {
     }
 
     private final ChatStore store;
+    private ThoughtDisplay thoughtDisplay;
     private final ProfileStore profile;
     private final boolean milkWording;
     private final Actions actions;
@@ -213,6 +214,7 @@ final class ChatPage extends FrameLayout {
     ChatPage(Context c, ChatStore store, ProfileStore profile, String restoreId, Actions actions) {
         super(c);
         this.store = store;
+        thoughtDisplay = ThoughtDisplay.read(store.preferences);
         this.profile = profile;
         milkWording = profile.personalization() == Personalization.DEEP_MILK;
         this.actions = actions;
@@ -281,42 +283,32 @@ final class ChatPage extends FrameLayout {
         FrameLayout body = new FrameLayout(c);
         page.addView(body, new LinearLayout.LayoutParams(MATCH, 0, 1));
         scroll = new ScrollView(c) {
-            private final int gestureSlop = ViewConfiguration.get(c).getScaledTouchSlop();
-            private float downX, downY;
-            private boolean inHorizontalContent;
-            private boolean horizontalGesture;
-            private boolean selectionGesture;
+            private final ReplyScrollGesture gesture = new ReplyScrollGesture(
+                    ViewConfiguration.get(c).getScaledTouchSlop());
             private Integer restoreRichFocusY;
 
             @Override public boolean onInterceptTouchEvent(MotionEvent event) {
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN -> {
                         restoreRichFocusY = null;
-                        downX = event.getX();
-                        downY = event.getY();
-                        horizontalGesture = false;
-                        int childGesture = HistoryDrawer.gestureAt(this, downX, downY);
-                        inHorizontalContent = childGesture == HistoryDrawer.HORIZONTAL_CONTENT;
-                        selectionGesture = childGesture == HistoryDrawer.SELECTION_HANDLE;
-                        boolean intercepted = super.onInterceptTouchEvent(event);
-                        return childGesture == 0 && intercepted;
+                        float x = event.getX(), y = event.getY();
+                        int child = HistoryDrawer.gestureAt(this,x,y);
+                        return gesture.down(x,y,child == HistoryDrawer.HORIZONTAL_CONTENT,
+                                child == HistoryDrawer.SELECTION_HANDLE,super.onInterceptTouchEvent(event));
                     }
                     case MotionEvent.ACTION_MOVE -> {
-                        if (horizontalGesture || selectionGesture) return false;
-                        if (inHorizontalContent) {
-                            float dx = Math.abs(event.getX() - downX);
-                            float dy = Math.abs(event.getY() - downY);
-                            if (Math.max(dx, dy) < gestureSlop) return false;
-                            horizontalGesture = dx > dy;
-                            inHorizontalContent = false;
-                            if (horizontalGesture) return false;
-                        }
+                        if (gesture.deferToChild(event.getX(),event.getY())) return false;
                     }
-                    case MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
-                        inHorizontalContent = horizontalGesture = selectionGesture = false;
-                    }
+                    case MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> gesture.clear();
                 }
                 return super.onInterceptTouchEvent(event);
+            }
+
+            @Override public void requestDisallowInterceptTouchEvent(boolean disallow) {
+                // WebView can claim a scrollable region before the swipe direction is clear.
+                // Keep observing movement. Selection handles still own their entire gesture.
+                if (disallow && gesture.decidingTableDrag()) return;
+                super.requestDisallowInterceptTouchEvent(disallow);
             }
 
             @Override public void requestChildFocus(View child, View focused) {
@@ -348,7 +340,10 @@ final class ChatPage extends FrameLayout {
                 finally { applyingLatest = wasApplying; }
                 Integer focusY = restoreRichFocusY;
                 restoreRichFocusY = null;
-                if (showSessionAtBottom) {
+                // A newly opened conversation can be laid out several times while the
+                // drawer closes. Keep its bottom fixed before each draw, even when the
+                // animated reply follower is paused during that transition.
+                if (showSessionAtBottom || (drawerMoving && followsBottom())) {
                     showSessionAtBottom = false;
                     scrollProgrammatically(messages.getHeight());
                 } else if (showSessionAtTop) {
@@ -1216,6 +1211,7 @@ final class ChatPage extends FrameLayout {
             ChatStore.Session loaded = null;
             try {
                 loaded = store.readCommittedSession(id);
+                if (loaded != null && match == null) markdown.prepareHistory(loaded, MESSAGE_PAGE);
             } catch (java.io.InterruptedIOException canceled) {
                 return;
             } catch (java.io.IOException unavailable) {
@@ -1908,6 +1904,17 @@ final class ChatPage extends FrameLayout {
         connectedPreviously = connected;
     }
 
+    void setThoughtDisplay(ThoughtDisplay mode) {
+        if (mode == thoughtDisplay) return;
+        thoughtDisplay = mode;
+        keepReplyResizeAnchor();
+        for (int i = 0; i < messages.getChildCount(); i++) {
+            ReplyTraceView trace = messages.getChildAt(i).findViewWithTag("reply-trace");
+            if (trace != null) trace.setThoughtDisplay(mode);
+        }
+        messages.requestLayout();
+    }
+
     void refreshFontSize() {
         ChatFontSize choice = ChatFontSize.read(getContext());
         choice.apply(input, 16);
@@ -2319,7 +2326,7 @@ final class ChatPage extends FrameLayout {
         bubble.onSelectionCopied(() -> showNotice(AppLanguage.text("已复制")));
         bubble.setChatFontSize(16);
         bubble.setTextColor(message.fromUser ? skin.ink : replyInk);
-        bubble.setText(message.text);
+        if (message.fromUser || !message.formatted) bubble.setText(message.text);
         bubble.setTextIsSelectable(true);
         bubble.setLineSpacing(dp(c, 4), 1);
         LinearLayout.LayoutParams params = linear(c, message.fromUser ? WRAP : MATCH, WRAP);
@@ -2346,7 +2353,7 @@ final class ChatPage extends FrameLayout {
             group.addView(versions, linear(c, WRAP, 30));
             View menuAnchor = message.text.isEmpty() ? group : bubble;
             Runnable edit = () -> editPrompt(message, group);
-            bubble.onMenu(() -> showMessageMenu(message, menuAnchor, edit), true);
+            bubble.onMenu(() -> showMessageMenu(message, menuAnchor, edit), this);
             if (message.text.isEmpty()) {
                 View attachmentsMenu = replyControl(R.drawable.history_rename, AppLanguage.text("修改附件消息"));
                 attachmentsMenu.setOnClickListener(v -> showMessageMenu(message, v, edit));
@@ -2358,7 +2365,7 @@ final class ChatPage extends FrameLayout {
         bubble.setPadding(0, dp(c, 4), 0, dp(c, 4));
         LinearLayout answer = new LinearLayout(c);
         answer.setOrientation(LinearLayout.VERTICAL);
-        ReplyTraceView trace = new ReplyTraceView(c, this::openSources, this::openBrowser, markdown, milkWording);
+        ReplyTraceView trace = new ReplyTraceView(c, this::openSources, this::openBrowser, markdown, milkWording, thoughtDisplay);
         trace.onManualToggle(() -> {
             followLatest = false;
             cancelScrollJump();
@@ -2368,7 +2375,7 @@ final class ChatPage extends FrameLayout {
         traceParams.bottomMargin = dp(c, 8);
         answer.addView(trace, traceParams);
         answer.addView(bubble, linear(c, MATCH, WRAP));
-        bubble.onMenu(() -> showMessageMenu(message, bubble, null), false);
+        bubble.onMenu(() -> showMessageMenu(message, bubble, null), null);
         messages.addView(answer, position, params);
         if (message.formatted) renderSavedReply(message, bubble);
         if (message == response) {
@@ -2592,16 +2599,19 @@ final class ChatPage extends FrameLayout {
             photo.setBackground(round(c, skin.subtle, 14, 0));
             photo.setClipToOutline(true);
             photo.setContentDescription(item.name());
-            LinearLayout.LayoutParams layout = linear(c, 74, 74);
+            SentPhotoSize known = media.size() == 1
+                    ? SentPhotoSize.fromPreview(item.preview()) : SentPhotoSize.TILE;
+            SentPhotoSize size = known != null ? known : SentPhotoSize.TILE;
+            LinearLayout.LayoutParams layout = linear(c, size.width(), size.height());
             if (columns++ > 0) layout.leftMargin = dp(c, 8);
             photos.addView(photo, layout);
             loadThumbnail(item, bitmap -> {
                 if (group.getParent() != messages) return;
-                if (media.size() == 1) {
+                if (known == null) {
+                    SentPhotoSize actual = SentPhotoSize.fit(bitmap.getWidth(),bitmap.getHeight());
                     keepReplyResizeAnchor();
-                    float scale = Math.min(229f / bitmap.getWidth(), 220f / bitmap.getHeight());
-                    layout.width = dp(c, Math.max(1, Math.round(bitmap.getWidth() * scale)));
-                    layout.height = dp(c, Math.max(1, Math.round(bitmap.getHeight() * scale)));
+                    layout.width = dp(c, actual.width());
+                    layout.height = dp(c, actual.height());
                     photo.setLayoutParams(layout);
                 }
                 photo.setImageBitmap(bitmap);
@@ -2801,7 +2811,8 @@ final class ChatPage extends FrameLayout {
             }
         }
         boolean keyGuide = !message.remote && ApiKeyGuide.isKeyGuide(message.text);
-        List<ReplySources.Source> webSources = new ReplySources(message.citations, message.toolCalls).list();
+        List<ReplySources.Source> webSources = message.formatted && message.remote && bubble instanceof ChatMessageText remote
+                ? remote.richSources() : new ReplySources(message.citations, message.toolCalls).list();
         if (!webSources.isEmpty()) {
             String label = AppLanguage.format("%1$d 个网页", webSources.size());
             LinearLayout badge = new LinearLayout(c);
@@ -3144,7 +3155,13 @@ final class ChatPage extends FrameLayout {
     }
 
     private boolean canFollowReply() {
-        return displayedEnd() == session.messages.size() && !drawerMoving && !showSessionAtBottom && followLatest && versionAnchor == null && promptEdit == null
+        return !drawerMoving && followsBottom();
+    }
+
+    private boolean followsBottom() {
+        return followLatest && !showSessionAtBottom && !showSessionAtTop
+                && displayedEnd() == session.messages.size() && versionAnchor == null && replyResizeAnchor == null
+                && promptEdit == null
                 && !jumpingToLatest && !trackingScrollTouch && !alignHistoryMatch
                 && scroll.getVisibility() == VISIBLE;
     }
@@ -3175,9 +3192,10 @@ final class ChatPage extends FrameLayout {
     }
 
     private void scrollProgrammatically(int offset) {
+        boolean previous = applyingLatest;
         applyingLatest = true;
-        scroll.scrollTo(0, offset);
-        applyingLatest = false;
+        try { scroll.scrollTo(0, offset); }
+        finally { applyingLatest = previous; }
     }
 
     private void refreshJumpButton() {

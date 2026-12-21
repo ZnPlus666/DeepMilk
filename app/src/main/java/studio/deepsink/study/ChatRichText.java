@@ -25,24 +25,21 @@ import java.util.function.Consumer;
 /** Hosts the bundled chat-demo renderer in an offline Android document. */
 final class ChatRichText extends WebView {
     static final String TAG = "chat-demo-body";
-    private static final int STREAM_INTERVAL_MS = 32;
-    private static final int INITIAL_LAYOUT_QUIET_MS = 90;
-    private static final int INITIAL_LAYOUT_MAX_MS = 650;
+    private static final int PENDING_LAYOUT_GRACE_MS = 180;
 
-    record HeightKey(String source, boolean reasoning, int windowWidth, int densityDpi, int fontZoom, boolean dark,
-                     List<ReplySources.Source> sources, String language) {
-        HeightKey(String source, boolean reasoning, int windowWidth, int densityDpi, int fontZoom, boolean dark,
-                  List<ReplySources.Source> sources) {
-            this(source, reasoning, windowWidth, densityDpi, fontZoom, dark, sources, AppLanguage.code());
-        }
-    }
+    // The height index needs a compact digest; WebView reuse also needs the exact source metadata and theme.
+    record HeightKey(String fingerprint, int fontZoom, List<ReplySources.Source> sources, boolean milk) {}
+
     private record PendingRender(String text, boolean streaming, boolean reasoning,
                                  List<ReplySources.Source> sources, HeightKey key) {}
 
     static HeightKey heightKey(Context context, String source, boolean reasoning, List<ReplySources.Source> sources) {
-        return new HeightKey(source, reasoning, context.getResources().getConfiguration().screenWidthDp,
-                context.getResources().getDisplayMetrics().densityDpi,
-                textZoom(context), Ui.colors(context).dark, new ArrayList<>(sources));
+        var resources = context.getResources();
+        int zoom = textZoom(context);
+        var theme = Ui.colors(context);
+        String key = ReplyLayoutCache.fingerprint(source, reasoning, resources.getConfiguration().screenWidthDp,
+                resources.getDisplayMetrics().densityDpi, zoom, theme.dark, sources, AppLanguage.code());
+        return new HeightKey(key, zoom, new ArrayList<>(sources), theme.milk);
     }
 
     private static int textZoom(Context context) {
@@ -70,14 +67,13 @@ final class ChatRichText extends WebView {
     private long cacheLookupRevision = -1;
     private ReplyRenderCache.Result cacheLookup;
     private ReplyRenderCache.Entry submittedCacheEntry;
-    private boolean submittedFromCache;
     private HeightKey measuredKey;
     private int measuredHeight;
     private boolean submitScheduled;
     private boolean resizeScheduled;
     private boolean layoutPaused;
     private boolean measuredLayoutPending;
-    private long firstFinishedMeasurement;
+    private long pendingSince;
     private String horizontalRegionJson = "[]";
     private List<RectF> horizontalRegions = Collections.emptyList();
     private List<RichSelectionMenu.Endpoint> selectionHandles = Collections.emptyList();
@@ -203,7 +199,8 @@ final class ChatRichText extends WebView {
         }
         if (!layoutPaused && !isSelectingText() && !submitScheduled) {
             submitScheduled = true;
-            postDelayed(submit, streaming ? STREAM_INTERVAL_MS : 0);
+            if (streaming && submittedRevision != 0) postOnAnimation(submit);
+            else post(submit);
         }
     }
 
@@ -227,7 +224,6 @@ final class ChatRichText extends WebView {
         if (!ready) return;
         String cached = render.key == null ? null : cacheLookup.serialized();
         submittedCacheEntry = render.key == null ? null : cacheLookup.entry();
-        submittedFromCache = cached != null;
         cacheLookup = null;
         pending = null;
         try {
@@ -240,16 +236,15 @@ final class ChatRichText extends WebView {
                     .put("reasoning", render.reasoning)
                     .put("key", "reply-" + branch).put("revision", submittedRevision);
             if (cached != null) data.put("cachedRender", cached);
-            String reportHeight = submittedKey != null || owner.hasRichPlaceholder() || submittedRevision == minimumHeightRevision
-                    ? ";requestAnimationFrame(window.DeepMilk.reportHeight)" : "";
-            evaluateJavascript("window.DeepMilk.render(" + data + ")" + reportHeight, null);
+            // The renderer reports geometry after the corresponding React commit.
+            evaluateJavascript("window.DeepMilk.render(" + data + ")", null);
         } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
     }
 
     void showPlainText() {
         clearTextSelection();
         minimumHeightRevision = revision + 1;
-        firstFinishedMeasurement = 0;
+        pendingSince = 0;
         pending = null;
         removeCallbacks(submit);
         submitScheduled = false;
@@ -319,7 +314,8 @@ final class ChatRichText extends WebView {
                 || getLayoutParams() == null) return;
         if (measuredKey != null && !measuredLayoutPending) heights.put(measuredKey, measuredHeight);
         boolean reveal = owner.hasRichPlaceholder();
-        if (reveal && (measuredLayoutPending || !initialFrameReady())) return;
+        if (reveal && !initialFrameReady()) return;
+        if (reveal && measuredLayoutPending && measuredHeight < Ui.dp(getContext(), 12)) return;
         if (!reveal && getLayoutParams().height == measuredHeight) return;
         if (preserveAnchor != null && android.os.SystemClock.uptimeMillis() < anchorUntil)
             preserveAnchor.run();
@@ -404,22 +400,25 @@ final class ChatRichText extends WebView {
 
     private void scheduleResize() {
         if (layoutPaused || measuredRevision < minimumHeightRevision) return;
-        boolean firstFrame = owner != null && owner.hasRichPlaceholder();
-        if (firstFrame && measuredLayoutPending) return;
-        if (firstFrame && measuredKey != null && readyVisualRevision < minimumHeightRevision) {
-            if (submittedFromCache && measuredRevision == submittedRevision) {
+        if (owner != null && owner.hasRichPlaceholder()) {
+            // Ask Chromium for a painted frame immediately. Only unfinished fonts,
+            // formulas or diagrams get a short grace period, shared across chunks.
+            if (!initialFrameReady()) return;
+            if (measuredLayoutPending) {
+                if (resizeScheduled) return;
+                long now = SystemClock.uptimeMillis();
+                if (pendingSince == 0) pendingSince = now;
+                long remaining = pendingSince + PENDING_LAYOUT_GRACE_MS - now;
+                if (remaining > 0) {
+                    resizeScheduled = true;
+                    postDelayed(resize, remaining);
+                    return;
+                }
+            } else if (pendingSince != 0) {
+                pendingSince = 0;
                 removeCallbacks(resize);
-                resizeScheduled = true;
-                postOnAnimation(resize);
-                return;
+                resizeScheduled = false;
             }
-            long now = SystemClock.uptimeMillis();
-            if (firstFinishedMeasurement == 0) firstFinishedMeasurement = now;
-            long remaining = Math.max(0, firstFinishedMeasurement + INITIAL_LAYOUT_MAX_MS - now);
-            removeCallbacks(resize);
-            resizeScheduled = true;
-            postDelayed(resize, Math.min(remaining, INITIAL_LAYOUT_QUIET_MS));
-            return;
         }
         if (resizeScheduled) return;
         resizeScheduled = true;
@@ -521,7 +520,7 @@ final class ChatRichText extends WebView {
     void preserveAnchor(Runnable action) {
         branch++;
         minimumHeightRevision = revision + 1;
-        firstFinishedMeasurement = 0;
+        pendingSince = 0;
         restoreAnchor(action);
     }
 

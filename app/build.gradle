@@ -2,11 +2,21 @@ plugins {
     id 'com.android.application'
 }
 
+// AndroidX already brings org.jetbrains:annotations. Avoid duplicate legacy Java 5 classes.
+configurations.configureEach {
+    exclude group: 'org.jetbrains', module: 'annotations-java5'
+}
+
 dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
     implementation 'androidx.exifinterface:exifinterface:1.4.2'
     implementation 'io.noties.markwon:core:4.6.2'
+    implementation 'io.noties.markwon:inline-parser:4.6.2'
+    implementation 'io.noties.markwon:syntax-highlight:4.6.2'
+    implementation 'com.atlassian.commonmark:commonmark-ext-gfm-strikethrough:0.13.0'
+    implementation 'ru.noties:jlatexmath-android:0.2.0'
+    annotationProcessor 'io.noties:prism4j-bundler:2.0.0'
     implementation 'io.noties.markwon:ext-tables:4.6.2'
 }
 
@@ -22,8 +32,8 @@ android {
         applicationId 'studio.deepsink.study'
         minSdk 24
         targetSdk 34
-        versionCode 26
-        versionName '1.2.2'
+        versionCode 27
+        versionName '1.2.3'
     }
 
     bundle {
